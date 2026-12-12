@@ -1,4 +1,5 @@
-# Allow the CYT LAN UI user to retarget cyt-ingest --session and bounce capture services.
+# Allow the CYT LAN UI user to retarget cyt-ingest --session, bounce capture services,
+# and run the client Wi‑Fi / hostname helper (never touches capture/monitor ifaces).
 # Install as /etc/sudoers.d/cyt-ui (mode 0440). Validate with: visudo -cf /etc/sudoers.d/cyt-ui
 #
 # Placeholders: __CYT_USER__, __CYT_HOME__
@@ -19,3 +20,4 @@ __CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl stop kismet-cyt
 __CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl stop kismet-cyt
 __CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl start kismet-cyt
 __CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl start kismet-cyt
+__CYT_USER__ ALL=(root) NOPASSWD: __CYT_HOME__/ui/bin/cyt-netctl

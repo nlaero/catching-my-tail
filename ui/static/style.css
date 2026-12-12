@@ -531,31 +531,75 @@ a.btn {
   text-decoration: none;
 }
 
-/* Ignore rows: label column | Remove column (always right-aligned). */
+/* Site-wide list rows: main column | right action column. */
+.list-row,
 .ignore-item,
-#known-list .ignore-item,
-#known-list .list-item {
+.list-item,
+.wifi-scan-item,
+.wifi-saved-item,
+.row.list-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
+  align-items: start;
   column-gap: 0.75rem;
-  margin: 0.35rem 0;
   width: 100%;
 }
+.ignore-item,
+.list-item,
+.wifi-scan-item,
+.wifi-saved-item {
+  align-items: center;
+  margin: 0.35rem 0;
+}
+.list-row-main,
 .ignore-item-main,
-#known-list .list-item > span {
+.list-item > span:first-child,
+.row.list-row > .list-row-main {
   grid-column: 1;
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.list-row-side,
+.list-row-actions,
 .ignore-item > button,
-#known-list .ignore-item > button,
-#known-list .list-item > button {
+.list-item > button,
+.wifi-scan-item > button,
+.wifi-scan-item > .wifi-item-actions,
+.wifi-saved-item > .wifi-item-actions,
+.row.list-row > .list-row-side {
   grid-column: 2;
   justify-self: end;
-  align-self: center;
+  align-self: start;
   white-space: nowrap;
   flex-shrink: 0;
+}
+.ignore-item > button,
+.list-item > button,
+.wifi-scan-item > button,
+.wifi-scan-item > .wifi-item-actions,
+.wifi-saved-item > .wifi-item-actions {
+  align-self: center;
+}
+.list-row-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0.45rem;
+  max-width: 12rem;
+}
+.list-row-actions,
+.wifi-item-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  justify-content: flex-end;
+}
+.wifi-scan-list,
+.wifi-saved-list {
+  margin-top: 0.35rem;
+}
+.row.list-row > .list-row-side .badge {
+  align-self: flex-end;
 }
 .mode-blurb {
   color: var(--ink);
@@ -727,6 +771,10 @@ a.btn {
   justify-content: space-between;
   gap: 0.75rem;
   align-items: flex-start;
+}
+/* Prefer list-row grid when present (site-wide action column). */
+.row.list-row > .row-top {
+  display: contents;
 }
 .ident {
   font-family: var(--mono);
@@ -1056,25 +1104,10 @@ a.history-link:focus-visible {
 .check input { width: 1rem; height: 1rem; }
 
 .list-item {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  column-gap: 0.75rem;
   padding: 0.55rem 0;
   border-bottom: 1px solid var(--line);
   font-family: var(--mono);
   font-size: 0.85rem;
-  width: 100%;
-}
-.list-item > span {
-  grid-column: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.list-item > button {
-  grid-column: 2;
-  justify-self: end;
-  white-space: nowrap;
 }
 .list-item:last-child { border-bottom: 0; }
 .list-item small { color: var(--muted); font-family: var(--font); }

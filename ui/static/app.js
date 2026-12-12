@@ -28,7 +28,7 @@ function historyLink(kind, key) {
   a.href = historyHref(kind, key);
   a.textContent = "History";
   a.title = kind === "ssid"
-    ? `Calendar & patterns for SSID ${key}`
+    ? `Calendar & patterns for probe SSID ${key}`
     : `Calendar & patterns for ${key}`;
   return a;
 }
@@ -47,7 +47,7 @@ function ssidLink(ssid, {className} = {}) {
   a.className = className || "ssid-link";
   a.href = ssidMapHref(ssid);
   a.textContent = ssid;
-  a.title = `Map WiGLE locations for ${ssid}`;
+  a.title = `Map WiGLE locations for probe SSID ${ssid}`;
   return a;
 }
 
@@ -132,7 +132,7 @@ function ignoreMacButton(mac, label) {
 function ignoreSsidButton(ssid) {
   const btn = document.createElement("button");
   btn.type = "button";
-  btn.textContent = `Ignore SSID`;
+  btn.textContent = `Ignore probe SSID`;
   btn.addEventListener("click", async () => {
     btn.disabled = true;
     try {
@@ -281,11 +281,10 @@ function renderSessions(sessions, sessionHelp) {
 function renderAlert(row) {
   const isSsid = row.match_kind === "directed_ssid" || row.protocol === "wifi_ssid";
   const el = document.createElement("article");
-  el.className = `row alert${isSsid ? " ssid" : ""}`;
+  el.className = `row list-row alert${isSsid ? " ssid" : ""}`;
 
-  const top = document.createElement("div");
-  top.className = "row-top";
-  const left = document.createElement("div");
+  const main = document.createElement("div");
+  main.className = "list-row-main";
   const ident = document.createElement("div");
   ident.className = "ident";
   if (isSsid) {
@@ -298,11 +297,11 @@ function renderAlert(row) {
   } else {
     appendIdentWithHistory(ident, {kind: "mac", key: row.address});
   }
-  left.append(ident);
-  if (!isSsid) left.append(vendorLine(row));
-  left.append(seenLine(row));
+  main.append(ident);
+  if (!isSsid) main.append(vendorLine(row));
+  main.append(seenLine(row));
   const hist = historyLine(row);
-  if (hist) left.append(hist);
+  if (hist) main.append(hist);
 
   const detail = document.createElement("div");
   detail.className = "detail";
@@ -318,21 +317,21 @@ function renderAlert(row) {
     if (windowProbes.length) appendProbeNames(detail, windowProbes, prefix);
     else detail.textContent = `${prefix}no named probes`;
   }
-  left.append(detail);
-  left.append(probeDetailLine(row, isSsid));
+  main.append(detail);
+  main.append(probeDetailLine(row, isSsid));
   const plist = allProbesList(row);
-  if (plist) left.append(plist);
-  top.append(left);
+  if (plist) main.append(plist);
 
+  const side = document.createElement("div");
+  side.className = "list-row-side";
   const badge = document.createElement("span");
   badge.className = "badge" + (row.geo_multi_location ? " geo" : "");
   badge.textContent = row.geo_label
     || (row.state || "alert").replaceAll("_", " ");
-  top.append(badge);
-  el.append(top);
+  side.append(badge);
 
   const actions = document.createElement("div");
-  actions.className = "actions";
+  actions.className = "list-row-actions";
   if (isSsid) {
     actions.append(ignoreSsidButton(row.ssid || row.address));
     for (const mac of row.contributor_addresses || []) {
@@ -341,7 +340,8 @@ function renderAlert(row) {
   } else {
     actions.append(ignoreMacButton(row.address));
   }
-  el.append(actions);
+  side.append(actions);
+  el.append(main, side);
   return el;
 }
 
@@ -405,10 +405,9 @@ function allProbesList(row) {
 function renderRecent(row) {
   const isSsid = row.kind === "ssid" || row.match_kind === "directed_ssid";
   const el = document.createElement("article");
-  el.className = `row${isSsid ? " ssid" : ""}`;
-  const top = document.createElement("div");
-  top.className = "row-top";
-  const left = document.createElement("div");
+  el.className = `row list-row${isSsid ? " ssid" : ""}`;
+  const main = document.createElement("div");
+  main.className = "list-row-main";
   const ident = document.createElement("div");
   ident.className = "ident";
   if (isSsid) {
@@ -428,27 +427,28 @@ function renderRecent(row) {
       primary: macText ? document.createTextNode(macText) : null,
     });
   }
-  left.append(ident);
-  if (!isSsid) left.append(vendorLine(row));
-  left.append(seenLine(row));
+  main.append(ident);
+  if (!isSsid) main.append(vendorLine(row));
+  main.append(seenLine(row));
   const hist = historyLine(row);
-  if (hist) left.append(hist);
+  if (hist) main.append(hist);
   const detail = document.createElement("div");
   detail.className = "detail";
   detail.textContent = `${row.state} · ${row.observations} obs / ${row.time_buckets} buckets`;
-  left.append(detail);
-  left.append(probeDetailLine(row, isSsid));
+  main.append(detail);
+  main.append(probeDetailLine(row, isSsid));
   const plist = allProbesList(row);
-  if (plist) left.append(plist);
-  top.append(left);
+  if (plist) main.append(plist);
+
+  const side = document.createElement("div");
+  side.className = "list-row-side";
   const badge = document.createElement("span");
   badge.className = `badge${row.state === "observed" ? " obs" : ""}`;
-  badge.textContent = isSsid ? "SSID" : "MAC";
-  top.append(badge);
-  el.append(top);
+  badge.textContent = isSsid ? "probe SSID" : "MAC";
+  side.append(badge);
 
   const actions = document.createElement("div");
-  actions.className = "actions";
+  actions.className = "list-row-actions";
   if (isSsid) {
     actions.append(ignoreSsidButton(row.ssid || row.label || row.address));
     for (const mac of row.contributor_addresses || []) {
@@ -457,7 +457,8 @@ function renderRecent(row) {
   } else if (row.address) {
     actions.append(ignoreMacButton(row.address));
   }
-  el.append(actions);
+  if (actions.childNodes.length) side.append(actions);
+  el.append(main, side);
   return el;
 }
 
@@ -476,9 +477,9 @@ function renderKnown(known, ssids) {
   }
   for (const row of known || []) {
     const item = document.createElement("div");
-    item.className = "list-item";
+    item.className = "ignore-item list-item";
     const vendor = row.vendor ? ` · ${esc(row.vendor)}` : "";
-    item.innerHTML = `<span>${esc(row.protocol)} ${esc(row.address)} <small>${esc(row.label || "")}${vendor}</small></span>`;
+    item.innerHTML = `<span class="ignore-item-main">${esc(row.protocol)} ${esc(row.address)} <small>${esc(row.label || "")}${vendor}</small></span>`;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "danger";
@@ -495,8 +496,8 @@ function renderKnown(known, ssids) {
   }
   for (const ssid of ssids || []) {
     const item = document.createElement("div");
-    item.className = "list-item";
-    item.innerHTML = `<span>ssid ${esc(ssid)} <small>UI filter only</small></span>`;
+    item.className = "ignore-item list-item";
+    item.innerHTML = `<span class="ignore-item-main">ssid ${esc(ssid)} <small>UI filter only</small></span>`;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "danger";

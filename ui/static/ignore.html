@@ -32,6 +32,7 @@
         <li><a href="/map">SSID Location Map</a></li>
         <li><a href="/probe-history">Probe History Log</a></li>
         <li><a href="/regular">Devices Regularly Seen</a></li>
+        <li><a href="/seen">Seen in period</a></li>
         <li><a href="/ignore" aria-current="page">Ignore list</a></li>
         <li><a href="/settings">Settings</a></li>
         <li><a href="/help">Operating Instructions</a></li>
@@ -54,7 +55,7 @@
 
   <div class="wrap page-ignore">
     <h2 class="page-title">Ignore list</h2>
-    <p class="hint">Ignored MACs (known table) and SSIDs are excluded from alerts in every mode. Remove one row, or clear the whole list.</p>
+    <p class="hint">Ignored MACs (known table) and <strong>probe / requested SSIDs</strong> (not AP beacons) are excluded from alerts in every mode. Remove one row, or clear the whole list.</p>
 
     <div id="error" class="error" hidden></div>
     <p id="toast" class="hint" hidden></p>
@@ -77,10 +78,10 @@
         <button class="primary" type="submit">Ignore MAC</button>
       </form>
       <form class="inline ssid" id="ssid-form" style="margin-top:0.75rem">
-        <label>SSID
+        <label>Probe / requested SSID
           <input name="ssid" type="text" placeholder="HomeNetwork" required autocomplete="off">
         </label>
-        <button class="primary" type="submit">Ignore SSID</button>
+        <button class="primary" type="submit">Ignore probe SSID</button>
       </form>
       <div class="actions" style="margin-top:0.65rem">
         <button type="button" class="primary" id="baseline-btn">Ignore all currently seen</button>

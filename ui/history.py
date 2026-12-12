@@ -91,7 +91,10 @@ def lookup_mac_history(db_path: Path, macs: list[str], *, before: float, now: fl
 
 
 def lookup_ssid_history(db_path: Path, ssids: list[str], *, before: float, now: float | None = None) -> dict[str, dict]:
-    """Prior directed/probe SSID sightings strictly before `before`."""
+    """Prior directed/probe SSID sightings strictly before `before`.
+
+    Only ``kind='probe'`` observations count — AP beacon SSIDs are ignored.
+    """
     now = time.time() if now is None else now
     ssids = sorted({s for s in ssids if s and s.strip()})
     if not ssids:
@@ -113,8 +116,9 @@ def lookup_ssid_history(db_path: Path, ssids: list[str], *, before: float, now: 
                        GROUP_CONCAT(DISTINCT json_extract(body, '$.session')) AS sessions
                 FROM observations
                 WHERE observed_at < ?
+                  AND json_extract(body, '$.kind') = 'probe'
                   AND json_extract(body, '$.ssid') IN ({placeholders})
-                  AND length(json_extract(body, '$.ssid')) > 0
+                  AND length(coalesce(json_extract(body, '$.ssid'), '')) > 0
                 GROUP BY ssid
             """
             for row in conn.execute(sql, [before, *chunk]):
@@ -203,7 +207,10 @@ def lookup_mac_lifetime(
 def lookup_ssid_lifetime(
     db_path: Path, ssids: list[str], *, bucket_seconds: float
 ) -> dict[str, dict]:
-    """Full-store lifetime stats for directed/probe SSIDs (not window-scoped)."""
+    """Full-store lifetime stats for directed/probe SSIDs (not window-scoped).
+
+    Only ``kind='probe'`` observations count — AP beacon SSIDs are ignored.
+    """
     ssids = sorted({s for s in ssids if s and s.strip()})
     if not ssids:
         return {}
@@ -224,8 +231,9 @@ def lookup_ssid_lifetime(
                        COUNT(*) AS observations,
                        COUNT(DISTINCT CAST(observed_at / ? AS INTEGER)) AS time_buckets
                 FROM observations
-                WHERE json_extract(body, '$.ssid') IN ({placeholders})
-                  AND length(json_extract(body, '$.ssid')) > 0
+                WHERE json_extract(body, '$.kind') = 'probe'
+                  AND json_extract(body, '$.ssid') IN ({placeholders})
+                  AND length(coalesce(json_extract(body, '$.ssid'), '')) > 0
                 GROUP BY ssid
             """
             for row in conn.execute(sql, [bucket_seconds, *chunk]):

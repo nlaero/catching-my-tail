@@ -1,6 +1,7 @@
 """Persistent per-MAC probe-SSID history derived from cyt.sqlite3 observations.
 
-Includes every nonempty directed probe SSID ever ingested for a MAC, regardless of
+Includes every nonempty directed probe / requested SSID ever ingested for a MAC
+(``kind='probe'`` only — never AP beacon SSIDs), regardless of
 the current analysis window or the CYT known/ignore list.
 """
 from __future__ import annotations

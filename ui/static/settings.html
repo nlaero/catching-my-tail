@@ -32,6 +32,7 @@
         <li><a href="/map">SSID Location Map</a></li>
         <li><a href="/probe-history">Probe History Log</a></li>
         <li><a href="/regular">Devices Regularly Seen</a></li>
+        <li><a href="/seen">Seen in period</a></li>
         <li><a href="/ignore">Ignore list</a></li>
         <li><a href="/settings" aria-current="page">Settings</a></li>
         <li><a href="/help">Operating Instructions</a></li>
@@ -59,6 +60,8 @@
 
     <nav class="settings-toc" aria-label="Settings sections">
       <a href="#sec-location">Location</a>
+      <a href="#sec-client-wifi">Joinable Wi‑Fi</a>
+      <a href="#sec-hostname">Hostname</a>
       <a href="#sec-hardware">Radios / hardware</a>
       <a href="#sec-modes">Modes</a>
       <a href="#sec-wigle">WiGLE</a>
@@ -93,6 +96,73 @@
       </form>
     </section>
 
+    <section class="settings-section" id="sec-client-wifi">
+      <h3>Joinable Wi‑Fi (internal card)</h3>
+      <p class="hint">
+        Connect the onboard client radio (<code>wlan0</code>) to home / phone hotspot networks.
+        Capture / monitor (<code>wlan1</code> / <code>wlan1mon</code>) is never touched.
+        Map each network name to a mode so CYT auto-switches when that network is connected.
+        These are joinable AP names — unrelated to probe/requested SSIDs in capture lists.
+      </p>
+      <div id="client-wifi-status" class="panel"></div>
+      <div class="actions" style="margin-top:0.65rem">
+        <button type="button" class="primary" id="client-wifi-scan">Scan networks</button>
+        <button type="button" id="client-wifi-disconnect">Disconnect client Wi‑Fi</button>
+        <button type="button" id="client-wifi-refresh">Refresh</button>
+      </div>
+      <p class="hint tiny">Scan uses the client radio only and does <strong>not</strong> drop the current Wi‑Fi association.</p>
+      <div id="client-wifi-scan-list" class="panel" style="margin-top:0.75rem" hidden></div>
+
+      <h4>Saved networks &amp; mode map</h4>
+      <p class="hint tiny">Connect joins a saved/mapped network on the client radio (uses the stored password). Scan → Connect works the same when the network is already saved; for a new secured network, Use + enter password, then Connect &amp; map.</p>
+      <label class="check">
+        <input type="checkbox" id="wifi-auto-connect" checked>
+        Auto-connect when a saved/mapped network is seen
+      </label>
+      <label class="check">
+        <input type="checkbox" id="wifi-auto-switch" checked>
+        Auto-switch mode when connected network matches a mapped SSID
+      </label>
+      <div id="client-wifi-networks" class="panel" style="margin-top:0.65rem"></div>
+      <form id="client-wifi-add-form" class="stack-form inline settings" style="margin-top:0.75rem">
+        <label>Network name (SSID)
+          <input id="wifi-add-ssid" name="ssid" type="text" required maxlength="32" autocomplete="off">
+        </label>
+        <label>Password
+          <input id="wifi-add-password" name="password" type="password" autocomplete="new-password" placeholder="leave blank if open / already saved">
+        </label>
+        <label>Mode when connected
+          <select id="wifi-add-mode" name="mode">
+            <option value="HOME">HOME</option>
+            <option value="MOBILE">MOBILE</option>
+            <option value="TRAVEL">TRAVEL</option>
+          </select>
+        </label>
+        <button type="submit" class="primary">Connect &amp; map</button>
+      </form>
+      <p class="hint" id="client-wifi-auto-line"></p>
+    </section>
+
+    <section class="settings-section" id="sec-hostname">
+      <h3>LAN hostname (mDNS)</h3>
+      <p class="hint">
+        mDNS name is <code>CYT.local</code> (avahi on <code>wlan0</code> only).
+        On a mobile hotspot use <code>http://CYT.local</code> (not bare <code>cyt</code>) —
+        or the DHCP IP shown below. Port <code>3424</code> stays available for port-forward.
+      </p>
+      <form id="hostname-form" class="stack-form inline settings">
+        <label class="check">
+          <input type="checkbox" id="hostname-enabled" checked>
+          Advertise hostname via mDNS
+        </label>
+        <label>Hostname
+          <input id="hostname-value" name="hostname" type="text" value="CYT" maxlength="63" pattern="[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?" required>
+        </label>
+        <button type="submit" class="primary">Save &amp; apply</button>
+      </form>
+      <p class="hint" id="hostname-status-line"></p>
+    </section>
+
     <section class="settings-section" id="sec-hardware">
       <h3>Radios / hardware</h3>
       <div id="wifi-status" class="panel"></div>
@@ -119,7 +189,7 @@
         </label>
         <label class="check">
           <input name="ssid_recurrence" type="checkbox">
-          Directed SSID recurrence
+          Directed probe-SSID recurrence (requested names, not AP beacons)
         </label>
         <label>Default sort
           <select name="sort">

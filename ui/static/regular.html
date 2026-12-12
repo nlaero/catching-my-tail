@@ -32,6 +32,7 @@
         <li><a href="/map">SSID Location Map</a></li>
         <li><a href="/probe-history">Probe History Log</a></li>
         <li><a href="/regular" aria-current="page">Devices Regularly Seen</a></li>
+        <li><a href="/seen">Seen in period</a></li>
         <li><a href="/ignore">Ignore list</a></li>
         <li><a href="/settings">Settings</a></li>
         <li><a href="/help">Operating Instructions</a></li>
@@ -55,14 +56,14 @@
   <div class="wrap page-regular">
     <h1 class="page-title">Devices Regularly Seen</h1>
     <p class="hint">
-      Weekday/time patterns and sighting calendars for <strong>MACs and probe SSIDs</strong> use
-      <strong>America/New_York</strong>. Select an entry for its day calendar; click a day to chart times.
-      Ignored MACs and ignored SSIDs are hidden by default.
+      Weekday/time patterns and sighting calendars for <strong>MACs and probe / requested SSIDs</strong>
+      (never AP beacons) use <strong>America/New_York</strong>. Select an entry for its day calendar; click a day to chart times.
+      Ignored MACs and ignored probe SSIDs are hidden by default.
     </p>
 
     <label class="regular-include-ignored">
       <input type="checkbox" id="include-ignored">
-      Include ignored MACs and SSIDs
+      Include ignored MACs and probe SSIDs
     </label>
 
     <div id="error" class="error" hidden></div>
@@ -74,7 +75,7 @@
         <div id="regular-list"></div>
         <p id="regular-empty" class="empty" hidden>No multi-day weekday patterns yet — keep capturing; patterns need several weekdays of history.</p>
 
-        <h2 class="regular-heading">Other MACs &amp; SSIDs</h2>
+        <h2 class="regular-heading">Other MACs &amp; probe SSIDs</h2>
         <p class="hint tiny">Browse calendars even before a pattern locks in.</p>
         <div id="emerging-list"></div>
         <p id="emerging-empty" class="empty" hidden>No devices in the store yet.</p>

@@ -6,7 +6,7 @@ boosting. Fixes come from gpsd (when running) or direct USB serial NMEA
 waiting on packaging or a mandatory gpsd install.
 
 Track file: gps_track.jsonl (TPV-like records with source=hardware).
-Env: CYT_GPS_TRACK overrides the track path (path override for installs).
+Env: CYT_GPS_TRACK overrides the track path (keeps the feature portable).
 """
 from __future__ import annotations
 

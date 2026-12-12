@@ -34,6 +34,7 @@
         <li><a href="/map" aria-current="page">SSID Location Map</a></li>
         <li><a href="/probe-history">Probe History Log</a></li>
         <li><a href="/regular">Devices Regularly Seen</a></li>
+        <li><a href="/seen">Seen in period</a></li>
         <li><a href="/ignore">Ignore list</a></li>
         <li><a href="/settings">Settings</a></li>
         <li><a href="/help">Operating Instructions</a></li>
@@ -57,9 +58,10 @@
   <div class="wrap map-page">
     <header class="map-header">
       <div>
-        <h2>WiGLE SSID map</h2>
+        <h2>WiGLE probe-SSID map</h2>
         <p class="hint">
-          Plots matching networks from WiGLE’s public database.
+          Enter a <strong>probe / requested SSID</strong> (not an AP beacon from live capture).
+          WiGLE then plots where that network name has been seen as an access point in its public database.
           Defaults: ~50 mi around mode location + last 1 year (America/New_York) — change any field before searching.
         </p>
       </div>
@@ -83,8 +85,8 @@
 
     <form id="map-form" class="map-form">
       <label>
-        SSID
-        <input id="ssid" name="ssid" type="text" required maxlength="32" autocomplete="off" placeholder="Exact SSID">
+        Probe / requested SSID
+        <input id="ssid" name="ssid" type="text" required maxlength="32" autocomplete="off" placeholder="Exact probe SSID name">
       </label>
       <label>
         From (America/New_York)
@@ -123,7 +125,7 @@
 
     <section class="map-meta">
       <h2>Results</h2>
-      <p id="summary" class="hint">Enter an SSID (or click a probe name on the main UI) to load pins.</p>
+      <p id="summary" class="hint">Enter a probe/requested SSID (or click a probe name on Live / Probe History) to load pins.</p>
       <ul id="pin-list" class="pin-list"></ul>
       <p class="hint tiny">
         Cache/locations: see Settings → Paths ·

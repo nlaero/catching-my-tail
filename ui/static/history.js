@@ -1,6 +1,7 @@
 "use strict";
 
-/** Focused single MAC/SSID history: calendar + day chart only (no full regularly-seen list). */
+/** Focused single MAC / probe-SSID history: calendar + day chart only (no full regularly-seen list).
+ *  SSID kind is always directed probe / requested names — never AP beacons. */
 const $ = (id) => document.getElementById(id);
 const TZ = "America/New_York";
 
@@ -134,7 +135,7 @@ async function loadFocused() {
       `/api/regular/device?kind=${encodeURIComponent(kind)}&key=${encodeURIComponent(key)}`
     );
     const name = detail.label ? `${detail.label} · ${detail.key}` : detail.key;
-    $("detail-title").textContent = `${detail.kind === "ssid" ? "SSID" : "MAC"} history · ${name}`;
+    $("detail-title").textContent = `${detail.kind === "ssid" ? "Probe SSID" : "MAC"} history · ${name}`;
     $("detail-typically").textContent = detail.typically_seen
       ? `Typically seen: ${detail.typically_seen}`
       : "No stable weekday/time pattern yet (needs more days).";

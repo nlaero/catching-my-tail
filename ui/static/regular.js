@@ -53,7 +53,7 @@ function deviceButton(row, {regular}) {
   btn.className = "regular-device" + (active ? " active" : "");
   btn.dataset.kind = row.kind || "mac";
   btn.dataset.key = row.key || row.address || row.ssid || "";
-  const kindLabel = row.kind === "ssid" ? "SSID" : "MAC";
+  const kindLabel = row.kind === "ssid" ? "probe SSID" : "MAC";
   btn.innerHTML = `
     <span class="regular-device-mac">${esc(entityTitle(row))}</span>
     <span class="regular-device-pattern">${esc(row.typically_seen || (regular ? "" : `${row.days_seen} day(s) · ${row.observations} hits`))}</span>
@@ -179,7 +179,7 @@ async function selectEntity(kind, key) {
       `/api/regular/device?kind=${encodeURIComponent(kind)}&key=${encodeURIComponent(key)}`
     );
     const name = detail.label ? `${detail.label} · ${detail.key}` : detail.key;
-    $("detail-title").textContent = `${detail.kind === "ssid" ? "SSID" : "MAC"} · ${name}`;
+    $("detail-title").textContent = `${detail.kind === "ssid" ? "Probe SSID" : "MAC"} · ${name}`;
     $("detail-typically").textContent = detail.typically_seen
       ? `Typically seen: ${detail.typically_seen}`
       : "No stable weekday/time pattern yet (needs more days).";

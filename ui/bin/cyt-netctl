@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""Privileged network helper for CYT LAN UI.
+
+ONLY touches the joinable (managed) Wi‑Fi client interface — never monitor /
+USB capture ifaces (wlan1, *mon, ath9k capture sticks used by Kismet).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+FORBIDDEN_IFACE_RE = re.compile(r"(^wlan1$|mon$|^p2p-)", re.I)
+SSID_RE = re.compile(r"^[\x20-\x7e]{1,32}$")
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _run(cmd: list[str], *, timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def _iw_ifaces() -> list[dict]:
+    out = []
+    try:
+        proc = _run(["iw", "dev"], timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return out
+    cur: dict | None = None
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("Interface "):
+            if cur:
+                out.append(cur)
+            cur = {"iface": line.split(None, 1)[1], "type": "unknown"}
+        elif cur and line.startswith("type "):
+            cur["type"] = line.split(None, 1)[1]
+        elif cur and line.startswith("ssid "):
+            cur["ssid"] = line.split(None, 1)[1]
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _driver(iface: str) -> str:
+    link = Path(f"/sys/class/net/{iface}/device/driver")
+    try:
+        return Path(os.readlink(link)).name
+    except OSError:
+        return "unknown"
+
+
+def detect_client_iface(preferred: str | None = None) -> str:
+    """Pick the onboard/managed client Wi‑Fi iface; never capture/monitor."""
+    if preferred:
+        preferred = preferred.strip()
+        if FORBIDDEN_IFACE_RE.search(preferred):
+            raise RuntimeError(f"refusing capture/monitor iface: {preferred}")
+        if not Path(f"/sys/class/net/{preferred}").is_dir():
+            raise RuntimeError(f"iface not found: {preferred}")
+        return preferred
+
+    iw = {i["iface"]: i for i in _iw_ifaces()}
+    candidates = []
+    for path in sorted(Path("/sys/class/net").glob("wlan*")):
+        name = path.name
+        if FORBIDDEN_IFACE_RE.search(name):
+            continue
+        info = iw.get(name) or {}
+        if info.get("type") == "monitor":
+            continue
+        driver = _driver(name)
+        # Prefer non-ath9k_htc (USB capture stick) for client.
+        score = 0
+        if name == "wlan0":
+            score += 10
+        if "ath9k" in driver:
+            score -= 5
+        if info.get("type") == "managed":
+            score += 3
+        candidates.append((score, name))
+    if not candidates:
+        raise RuntimeError("no joinable Wi‑Fi client interface found")
+    candidates.sort(reverse=True)
+    return candidates[0][1]
+
+
+def assert_client_iface(iface: str) -> str:
+    iface = detect_client_iface(iface)
+    if FORBIDDEN_IFACE_RE.search(iface):
+        raise RuntimeError(f"refusing capture/monitor iface: {iface}")
+    # Double-check current type
+    for info in _iw_ifaces():
+        if info["iface"] == iface and info.get("type") == "monitor":
+            raise RuntimeError(f"refusing monitor-mode iface: {iface}")
+    return iface
+
+
+def wifi_status(iface: str) -> dict:
+    iface = assert_client_iface(iface)
+    st = {
+        "iface": iface,
+        "driver": _driver(iface),
+        "connected": False,
+        "ssid": None,
+        "ip4": [],
+        "state": "unknown",
+        "connection": None,
+    }
+    try:
+        proc = _run(["nmcli", "-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION,IP4.ADDRESS,GENERAL.DEVICE", "device", "show", iface])
+        for line in (proc.stdout or "").splitlines():
+            if ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            if key == "GENERAL.STATE":
+                st["state"] = val
+                st["connected"] = val.startswith("100")
+            elif key == "GENERAL.CONNECTION":
+                st["connection"] = val if val and val != "--" else None
+            elif key.startswith("IP4.ADDRESS"):
+                st["ip4"].append(val.split("/")[0])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        st["error"] = str(exc)
+    # SSID from iw
+    for info in _iw_ifaces():
+        if info["iface"] == iface and info.get("ssid"):
+            st["ssid"] = info["ssid"]
+    if not st["ssid"] and st.get("connection"):
+        # fallback: nmcli connection show
+        try:
+            proc = _run(["nmcli", "-t", "-f", "802-11-wireless.ssid", "connection", "show", st["connection"]])
+            for line in (proc.stdout or "").splitlines():
+                if line.startswith("802-11-wireless.ssid:"):
+                    st["ssid"] = line.split(":", 1)[1] or None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return st
+
+
+def wifi_scan(iface: str, *, rescan: bool = True) -> list[dict]:
+    """List nearby networks on the client iface.
+
+    A rescan on brcmfmac keeps the current association (verified); it does not
+    tear down the joinable link. Capture/monitor radios are never touched.
+    """
+    iface = assert_client_iface(iface)
+    if rescan:
+        _run(["nmcli", "device", "wifi", "rescan", "ifname", iface], timeout=30)
+    proc = _run(
+        ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY,BSSID", "device", "wifi", "list", "ifname", iface],
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "wifi scan failed").strip())
+    rows = []
+    seen = set()
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split(":")
+        # BSSID contains colons — nmcli -t escapes as \:
+        # Safer parse: use first fields then rest
+        # Format with -t and BSSID: IN-USE:SSID:SIGNAL:SECURITY:BSSID (BSSID escaped)
+        raw = line.replace("\\:", "\0")
+        bits = raw.split(":")
+        if len(bits) < 4:
+            continue
+        in_use = bits[0] == "*"
+        ssid = bits[1].replace("\0", ":")
+        signal = bits[2]
+        security = bits[3].replace("\0", ":")
+        if not ssid or ssid in seen:
+            continue
+        seen.add(ssid)
+        try:
+            sig = int(signal)
+        except ValueError:
+            sig = 0
+        rows.append({"ssid": ssid, "signal": sig, "security": security, "in_use": in_use})
+    rows.sort(key=lambda r: (-int(r["in_use"]), -r["signal"], r["ssid"].lower()))
+    return rows
+
+
+def wifi_saved() -> list[dict]:
+    proc = _run(["nmcli", "-t", "-f", "NAME,UUID,TYPE,DEVICE", "connection", "show"], timeout=15)
+    out = []
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split(":")
+        if len(parts) < 4:
+            continue
+        name, uuid, ctype, device = parts[0], parts[1], parts[2], parts[3]
+        if ctype not in {"802-11-wireless", "wifi"}:
+            continue
+        if device and FORBIDDEN_IFACE_RE.search(device):
+            continue
+        ssid = name
+        try:
+            detail = _run(["nmcli", "-t", "-f", "802-11-wireless.ssid,connection.interface-name", "connection", "show", uuid], timeout=10)
+            iface_bound = None
+            for dline in (detail.stdout or "").splitlines():
+                if dline.startswith("802-11-wireless.ssid:"):
+                    ssid = dline.split(":", 1)[1] or name
+                elif dline.startswith("connection.interface-name:"):
+                    val = dline.split(":", 1)[1]
+                    iface_bound = val if val and val != "--" else None
+            if iface_bound and FORBIDDEN_IFACE_RE.search(iface_bound):
+                continue
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        out.append({"name": name, "uuid": uuid, "ssid": ssid, "device": device or None})
+    return out
+
+
+def _bind_and_autoconnect(iface: str, ssid: str) -> str | None:
+    """Pin connection to client iface + enable NetworkManager autoconnect. Returns uuid."""
+    uuid = None
+    for conn in wifi_saved():
+        if conn["ssid"] == ssid or conn["name"] == ssid:
+            uuid = conn["uuid"]
+            break
+    target = uuid or ssid
+    try:
+        _run(
+            [
+                "nmcli",
+                "connection",
+                "modify",
+                target,
+                "connection.interface-name",
+                iface,
+                "connection.autoconnect",
+                "yes",
+                "connection.autoconnect-priority",
+                "100",
+            ],
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return uuid
+
+
+def wifi_connect(iface: str, ssid: str, password: str | None) -> dict:
+    iface = assert_client_iface(iface)
+    if not SSID_RE.match(ssid):
+        raise RuntimeError("invalid ssid")
+    cmd = ["nmcli", "device", "wifi", "connect", ssid, "ifname", iface]
+    if password:
+        cmd.extend(["password", password])
+    proc = _run(cmd, timeout=90)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "connect failed").strip())
+    uuid = _bind_and_autoconnect(iface, ssid)
+    # Re-advertise CYT.local on the new DHCP address (phone hotspot / home AP).
+    refresh_mdns()
+    return {
+        "ok": True,
+        "ssid": ssid,
+        "iface": iface,
+        "uuid": uuid,
+        "status": wifi_status(iface),
+        "reach": reach_urls(iface=iface),
+    }
+
+
+def wifi_enable_autoconnect(iface: str | None = None) -> dict:
+    """Ensure all client Wi‑Fi profiles autoconnect on the joinable iface."""
+    iface = assert_client_iface(iface) if iface else detect_client_iface()
+    updated = []
+    for conn in wifi_saved():
+        uuid = conn["uuid"]
+        proc = _run(
+            [
+                "nmcli",
+                "connection",
+                "modify",
+                uuid,
+                "connection.interface-name",
+                iface,
+                "connection.autoconnect",
+                "yes",
+                "connection.autoconnect-priority",
+                "100",
+            ],
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            updated.append({"ssid": conn["ssid"], "uuid": uuid})
+    return {"ok": True, "iface": iface, "updated": updated}
+
+
+def wifi_disconnect(iface: str) -> dict:
+    iface = assert_client_iface(iface)
+    proc = _run(["nmcli", "device", "disconnect", iface], timeout=30)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "disconnect failed").strip())
+    return {"ok": True, "iface": iface, "status": wifi_status(iface)}
+
+
+def wifi_forget(ssid_or_uuid: str) -> dict:
+    key = (ssid_or_uuid or "").strip()
+    if not key:
+        raise RuntimeError("ssid/uuid required")
+    # Never delete connections bound to capture ifaces
+    for conn in wifi_saved():
+        if conn["ssid"] == key or conn["name"] == key or conn["uuid"] == key:
+            if conn.get("device") and FORBIDDEN_IFACE_RE.search(conn["device"]):
+                raise RuntimeError("refusing to modify capture-iface connection")
+            proc = _run(["nmcli", "connection", "delete", conn["uuid"]], timeout=30)
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or proc.stdout or "delete failed").strip())
+            return {"ok": True, "deleted": conn}
+    raise RuntimeError("connection not found")
+
+
+def _client_ipv4(iface: str | None = None) -> list[str]:
+    iface = iface or detect_client_iface()
+    addrs = []
+    try:
+        proc = _run(["nmcli", "-t", "-f", "IP4.ADDRESS", "device", "show", iface], timeout=10)
+        for line in (proc.stdout or "").splitlines():
+            if ":" not in line:
+                continue
+            val = line.split(":", 1)[1].strip()
+            if val and val != "--":
+                addrs.append(val.split("/")[0])
+    except (OSError, subprocess.TimeoutExpired, RuntimeError):
+        pass
+    return addrs
+
+
+def _static_hostname() -> str:
+    try:
+        proc = _run(["hostnamectl", "--static"], timeout=5)
+        name = (proc.stdout or "").strip()
+        if name:
+            return name
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    try:
+        return Path("/etc/hostname").read_text(encoding="utf-8").strip() or "CYT"
+    except OSError:
+        return os.uname().nodename or "CYT"
+
+
+def reach_urls(hostname: str | None = None, iface: str | None = None) -> dict:
+    """Reliable UI URLs for LAN / phone-hotspot clients.
+
+    Bare http://cyt is NOT mDNS — phones often resolve it via public DNS and miss the Pi.
+    Prefer http://CYT.local/ and http://<dhcp-ip>/.
+    """
+    try:
+        iface = iface or detect_client_iface()
+    except RuntimeError:
+        iface = None
+    host = (hostname or _static_hostname() or "CYT").strip() or "CYT"
+    ip4 = _client_ipv4(iface) if iface else []
+    mdns = f"{host}.local"
+    urls = {
+        "mdns": [f"http://{mdns}/", f"http://{mdns}:3424/"],
+        "ip": [f"http://{ip}/" for ip in ip4] + [f"http://{ip}:3424/" for ip in ip4],
+        "unreliable": [f"http://{host}/", f"http://{host.lower()}/"],
+    }
+    preferred = []
+    if ip4:
+        preferred.append(f"http://{ip4[0]}/")
+    preferred.append(f"http://{mdns}/")
+    preferred.append(f"http://{mdns}:3424/")
+    return {
+        "hostname": host,
+        "mdns": mdns,
+        "iface": iface,
+        "ip4": ip4,
+        "preferred": preferred,
+        "urls": urls,
+        "note": (
+            "On a phone hotspot use http://CYT.local/ or http://<Pi-IP>/ "
+            "(shown in Settings). Bare http://cyt is not mDNS and often hits the wrong host."
+        ),
+    }
+
+
+def refresh_mdns() -> dict:
+    proc = _run(["systemctl", "try-reload-or-restart", "avahi-daemon"], timeout=20)
+    return {
+        "ok": proc.returncode == 0,
+        "avahi": ( _run(["systemctl", "is-active", "avahi-daemon"], timeout=5).stdout or "").strip(),
+    }
+
+
+def hostname_get() -> dict:
+    pretty = None
+    static = None
+    try:
+        proc = _run(["hostnamectl", "--json=short", "status"], timeout=10)
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            static = data.get("Hostname") or data.get("StaticHostname")
+            pretty = data.get("PrettyHostname")
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        pass
+    if not static:
+        static = Path("/etc/hostname").read_text(encoding="utf-8").strip() if Path("/etc/hostname").exists() else os.uname().nodename
+    avahi = None
+    try:
+        proc = _run(["systemctl", "is-active", "avahi-daemon"], timeout=5)
+        avahi = (proc.stdout or "").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        avahi = "unknown"
+    reach = reach_urls(static)
+    return {
+        "hostname": static,
+        "pretty": pretty,
+        "mdns": f"{static}.local" if static else None,
+        "avahi": avahi,
+        "ip4": reach.get("ip4") or [],
+        "reach": reach,
+    }
+
+
+def hostname_set(name: str) -> dict:
+    name = (name or "").strip()
+    if not HOSTNAME_RE.match(name):
+        raise RuntimeError("hostname must be alphanumeric/hyphen, ≤63 chars")
+    proc = _run(["hostnamectl", "set-hostname", name], timeout=15)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "hostnamectl failed").strip())
+    # Keep /etc/hosts 127.0.1.1 mapping in sync for local short-name on the Pi.
+    try:
+        hosts = Path("/etc/hosts")
+        lines = hosts.read_text(encoding="utf-8").splitlines()
+        out = []
+        replaced = False
+        for line in lines:
+            if line.startswith("127.0.1.1"):
+                out.append(f"127.0.1.1\t{name}")
+                replaced = True
+            else:
+                out.append(line)
+        if not replaced:
+            out.append(f"127.0.1.1\t{name}")
+        hosts.write_text("\n".join(out) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    # Refresh mDNS advertisement
+    refresh_mdns()
+    return {"ok": True, **hostname_get()}
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print(json.dumps({"ok": False, "error": "usage: cyt-netctl <cmd> ..."}), file=sys.stderr)
+        return 2
+    cmd = argv[1]
+    try:
+        if cmd == "client-iface":
+            preferred = argv[2] if len(argv) > 2 else None
+            payload = {"ok": True, "iface": detect_client_iface(preferred)}
+        elif cmd == "wifi-status":
+            iface = argv[2] if len(argv) > 2 else detect_client_iface()
+            payload = {"ok": True, **wifi_status(iface)}
+        elif cmd == "wifi-scan":
+            iface = argv[2] if len(argv) > 2 else detect_client_iface()
+            # optional 3rd arg: "norescan"
+            do_rescan = not (len(argv) > 3 and argv[3] in {"norescan", "0", "false"})
+            payload = {
+                "ok": True,
+                "iface": iface,
+                "rescan": do_rescan,
+                "keeps_association": True,
+                "networks": wifi_scan(iface, rescan=do_rescan),
+            }
+        elif cmd == "wifi-saved":
+            payload = {"ok": True, "connections": wifi_saved()}
+        elif cmd == "wifi-connect":
+            if len(argv) < 4:
+                raise RuntimeError("wifi-connect requires iface and ssid")
+            iface, ssid = argv[2], argv[3]
+            password = argv[4] if len(argv) > 4 else None
+            payload = wifi_connect(iface, ssid, password)
+        elif cmd == "wifi-disconnect":
+            iface = argv[2] if len(argv) > 2 else detect_client_iface()
+            payload = wifi_disconnect(iface)
+        elif cmd == "wifi-forget":
+            if len(argv) < 3:
+                raise RuntimeError("wifi-forget requires ssid/uuid")
+            payload = wifi_forget(argv[2])
+        elif cmd == "wifi-enable-autoconnect":
+            iface = argv[2] if len(argv) > 2 else None
+            payload = wifi_enable_autoconnect(iface)
+        elif cmd == "hostname-get":
+            payload = {"ok": True, **hostname_get()}
+        elif cmd == "hostname-set":
+            if len(argv) < 3:
+                raise RuntimeError("hostname-set requires name")
+            payload = hostname_set(argv[2])
+        elif cmd == "reach-urls":
+            payload = {"ok": True, **reach_urls()}
+        elif cmd == "mdns-refresh":
+            payload = {"ok": True, **refresh_mdns(), **reach_urls()}
+        else:
+            raise RuntimeError(f"unknown command: {cmd}")
+        print(json.dumps(payload))
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

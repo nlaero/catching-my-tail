@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import signal
 import sqlite3
 import subprocess
@@ -58,9 +59,35 @@ from wigle import (
     test_credentials as wigle_test_credentials,
 )
 from hardware import capture_adapter_status, hardware_status
+from client_lan import (
+    DEFAULT_HOSTNAME,
+    ensure_hostname_from_settings,
+    hostname_apply,
+    hostname_status,
+    last_auto_join,
+    last_auto_switch,
+    maybe_auto_join,
+    maybe_auto_switch_mode,
+    normalize_hostname_settings,
+    normalize_wifi_settings,
+    start_client_wifi_poller,
+    wifi_connect,
+    wifi_disconnect,
+    wifi_enable_autoconnect,
+    wifi_forget,
+    wifi_saved,
+    wifi_scan,
+    wifi_status as client_wifi_status,
+)
+from seen_range import (
+    default_range_bounds,
+    format_local as format_range_local,
+    list_seen_in_range,
+    parse_local_dt,
+)
 
 ROOT = Path(__file__).resolve().parent
-# Install defaults: prefer env; otherwise CYT_HOME (parent of ui/) or ../ next to this tree.
+# Portable defaults: prefer env; otherwise CYT_HOME (parent of ui/) or ../ next to this tree.
 CYT_HOME = Path(os.environ.get("CYT_HOME", str(ROOT.parent)))
 DB_PATH = Path(os.environ.get("CYT_DB", str(CYT_HOME / "cyt.sqlite3")))
 KISMET_LOG_DIR = Path(os.environ.get("KISMET_LOG_DIR", str(CYT_HOME / "kismet_logs")))
@@ -95,7 +122,39 @@ SETTINGS_PATH = Path(os.environ.get("CYT_SETTINGS", str(ROOT / "settings.json"))
 IGNORED_SSIDS_PATH = Path(os.environ.get("CYT_IGNORED_SSIDS", str(ROOT / "ignored_ssids.json")))
 STATIC = ROOT / "static"
 HOST = os.environ.get("CYT_UI_HOST", "0.0.0.0")
-PORT = int(os.environ.get("CYT_UI_PORT", "3424"))
+
+
+def _parse_listen_ports() -> list[int]:
+    """Primary UI on 3424 (port-forward friendly); also serve 80 for http://CYT."""
+    raw = os.environ.get("CYT_UI_PORTS")
+    if raw is None or not str(raw).strip():
+        # Default: keep 3424 and add 80 when unset.
+        primary = int(os.environ.get("CYT_UI_PORT", "3424"))
+        extras = []
+        if primary != 80 and os.environ.get("CYT_UI_ALSO_PORT80", "1").strip() not in {"0", "false", "no"}:
+            extras.append(80)
+        ports = [primary, *extras]
+    else:
+        ports = []
+        for part in str(raw).split(","):
+            part = part.strip()
+            if not part:
+                continue
+            ports.append(int(part))
+    # Dedupe, preserve order; 3424 first when present for logging clarity.
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for p in ports:
+        if p not in seen:
+            seen.add(p)
+            ordered.append(p)
+    if not ordered:
+        ordered = [3424]
+    return ordered
+
+
+PORTS = _parse_listen_ports()
+PORT = PORTS[0]
 OBSERVER_DEFAULT = os.environ.get("CYT_OBSERVER", "cyt-pi")
 SERVICES = ("kismet-cyt", "cyt-ingest", "cyt-serve", "cyt-ui")
 SORT_OPTIONS = ("last_seen", "most_seen", "first_seen", "buckets")
@@ -179,6 +238,18 @@ DEFAULT_SETTINGS = {
     # Recent activity list display only — does NOT change alert determination.
     "recent_hours": 4,
     "recent_minutes": 0,
+    # Joinable (wlan0) Wi‑Fi: SSID → mode map + auto-switch. Never touches capture iface.
+    "client_wifi": {
+        "iface": None,
+        "auto_switch_mode": True,
+        "auto_connect": True,
+        "networks": [],
+    },
+    # LAN mDNS hostname (avahi) so UI is reachable as http://CYT.local:3424
+    "lan_hostname": {
+        "enabled": True,
+        "hostname": DEFAULT_HOSTNAME,
+    },
 }
 
 DATA_HELP = (
@@ -196,6 +267,7 @@ DATA_HELP = (
     "alert membership still uses the mode window only. "
     "In every mode, non-ignored identifiers can alert; rows also flag prior sightings "
     "(“also seen N days ago / prior session”). "
+    "Wherever the UI says SSID, it means directed probe / requested SSIDs — never AP beacons alone. "
     "Recent activity Hours/Minutes in Settings only change that list’s display lookback. "
     "Modes retarget cyt-ingest --session (home / mobile / travel-…). "
     "TRAVEL is a disposable stay: use Clear trip data to wipe that travel session’s CYT rows and "
@@ -278,6 +350,8 @@ def settings() -> dict:
     travel = data.get("travel_session")
     data["travel_session"] = str(travel) if travel else None
     data["mode_selected"] = data["mode"] is not None
+    data["client_wifi"] = normalize_wifi_settings(data.get("client_wifi"))
+    data["lan_hostname"] = normalize_hostname_settings(data.get("lan_hostname"))
     return data
 
 
@@ -1138,12 +1212,17 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/history":
                 body = (STATIC / "history.html").read_bytes()
                 return self._send(200, body, "text/html")
+            if url.path in {"/seen", "/seen-range"}:
+                body = (STATIC / "seen.html").read_bytes()
+                return self._send(200, body, "text/html")
             if url.path == "/probe-history.js":
                 return self._send(200, (STATIC / "probe-history.js").read_bytes(), "text/javascript")
             if url.path == "/regular.js":
                 return self._send(200, (STATIC / "regular.js").read_bytes(), "text/javascript")
             if url.path == "/history.js":
                 return self._send(200, (STATIC / "history.js").read_bytes(), "text/javascript")
+            if url.path == "/seen.js":
+                return self._send(200, (STATIC / "seen.js").read_bytes(), "text/javascript")
             if url.path == "/calendar-ui.js":
                 return self._send(200, (STATIC / "calendar-ui.js").read_bytes(), "text/javascript")
             if url.path == "/map.js":
@@ -1174,6 +1253,7 @@ class Handler(BaseHTTPRequestHandler):
                         "ok": True,
                         "db": str(DB_PATH),
                         "port": PORT,
+                        "ports": list(PORTS),
                         "mode": cfg.get("mode"),
                         "mode_selected": bool(cfg.get("mode_selected")),
                         "manuf_source": manuf_source(),
@@ -1428,6 +1508,14 @@ class Handler(BaseHTTPRequestHandler):
                         "storage": storage,
                         "retention": retention_public_status(),
                         "display_timezone": "America/New_York",
+                        "client_lan": {
+                            "wifi": client_wifi_status(cfg),
+                            "saved": wifi_saved(),
+                            "hostname": hostname_status(),
+                            "auto_switch": last_auto_switch(),
+                            "auto_join": last_auto_join(),
+                            "modes": list(MODE_OPTIONS),
+                        },
                         "clear_preview": travel_clear_preview() if cfg.get("mode") == "TRAVEL" else None,
                         "paths": {
                             "settings": str(SETTINGS_PATH),
@@ -1440,6 +1528,67 @@ class Handler(BaseHTTPRequestHandler):
                         },
                     },
                 )
+            if url.path == "/api/client-wifi":
+                cfg = settings()
+                return self._json(
+                    200,
+                    {
+                        "status": client_wifi_status(cfg),
+                        "saved": wifi_saved(),
+                        "settings": cfg.get("client_wifi"),
+                        "auto_switch": last_auto_switch(),
+                        "auto_join": last_auto_join(),
+                        "modes": list(MODE_OPTIONS),
+                        "scan_keeps_association": True,
+                    },
+                )
+            if url.path == "/api/client-wifi/scan":
+                cfg = settings()
+                # Soft scan on wlan0 — does not drop the current association.
+                return self._json(200, wifi_scan(cfg, rescan=True))
+            if url.path == "/api/hostname":
+                cfg = settings()
+                return self._json(
+                    200,
+                    {
+                        "status": hostname_status(),
+                        "settings": cfg.get("lan_hostname"),
+                        "ui_hint": (
+                            "Prefer http://CYT.local/ or http://<Pi-IP>/ on a phone hotspot. "
+                            "Bare http://cyt is not mDNS and often resolves elsewhere."
+                        ),
+                    },
+                )
+            if url.path == "/api/seen":
+                query = parse_qs(url.query)
+                start_raw = (query.get("start") or [None])[0]
+                end_raw = (query.get("end") or [None])[0]
+                kind = (query.get("kind") or ["all"])[0]
+                include_raw = str((query.get("include_ignored") or ["0"])[0]).strip().lower()
+                include_ignored = include_raw in {"1", "true", "yes"}
+                start_ts = parse_local_dt(start_raw)
+                end_ts = parse_local_dt(end_raw, end_of_minute=True)
+                if start_ts is None or end_ts is None:
+                    d_start, d_end = default_range_bounds()
+                    if start_ts is None:
+                        start_ts = d_start
+                    if end_ts is None:
+                        end_ts = d_end
+                with open_store() as store:
+                    known = store.known("list")
+                payload = list_seen_in_range(
+                    DB_PATH,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    known=known,
+                    ignored_ssids=ignored_ssids(),
+                    include_ignored=include_ignored,
+                    kind=kind,
+                )
+                for row in payload.get("results") or []:
+                    if row.get("kind") == "mac":
+                        row.update(enrich_mac_fields(row.get("key")))
+                return self._json(200, payload)
             if url.path == "/api/wigle/progress":
                 return self._json(200, wigle_search_progress())
             if url.path == "/api/map/defaults":
@@ -1556,6 +1705,17 @@ class Handler(BaseHTTPRequestHandler):
                     if sort not in SORT_OPTIONS:
                         raise ValueError(f"sort must be one of {', '.join(SORT_OPTIONS)}")
                     current["sort"] = sort
+                hostname_changed = False
+                if "client_wifi" in payload:
+                    current["client_wifi"] = normalize_wifi_settings(payload.get("client_wifi"))
+                if "lan_hostname" in payload:
+                    new_host = normalize_hostname_settings(payload.get("lan_hostname"))
+                    old_host = current.get("lan_hostname") or {}
+                    hostname_changed = (
+                        new_host.get("enabled") != old_host.get("enabled")
+                        or new_host.get("hostname") != old_host.get("hostname")
+                    )
+                    current["lan_hostname"] = new_host
                 # Validate via Rules construction
                 Rules(
                     window_seconds=current["window_seconds"],
@@ -1569,7 +1729,64 @@ class Handler(BaseHTTPRequestHandler):
                 # Drop derived field from disk (recomputed on load).
                 to_save = {k: v for k, v in current.items() if k != "recent_window_seconds"}
                 save_json(SETTINGS_PATH, to_save)
-                return self._json(200, settings())
+                result = settings()
+                if hostname_changed:
+                    result["hostname_apply"] = ensure_hostname_from_settings(result)
+                return self._json(200, result)
+
+            if url.path == "/api/client-wifi/connect":
+                cfg = settings()
+                ssid = str(payload.get("ssid") or "").strip()
+                if not ssid:
+                    raise ValueError("ssid is required")
+                password = payload.get("password")
+                password_arg = None if password is None or str(password) == "" else str(password)
+                result = wifi_connect(ssid, password_arg, settings=cfg)
+                wifi_enable_autoconnect(cfg)
+                # Immediate mode switch if mapped.
+                maybe_auto_switch_mode(settings, apply_mode)
+                return self._json(
+                    200,
+                    {
+                        **result,
+                        "auto_switch": last_auto_switch(),
+                        "auto_join": last_auto_join(),
+                        "status": client_wifi_status(cfg),
+                    },
+                )
+
+            if url.path == "/api/client-wifi/disconnect":
+                cfg = settings()
+                result = wifi_disconnect(settings=cfg)
+                return self._json(200, result)
+
+            if url.path == "/api/client-wifi/forget":
+                target = str(payload.get("ssid") or payload.get("uuid") or "").strip()
+                if not target:
+                    raise ValueError("ssid or uuid is required")
+                result = wifi_forget(target)
+                # Also drop from mode map if present
+                cfg = settings()
+                wifi_cfg = normalize_wifi_settings(cfg.get("client_wifi"))
+                wifi_cfg["networks"] = [n for n in wifi_cfg["networks"] if n["ssid"] != target]
+                cfg["client_wifi"] = wifi_cfg
+                to_save = {k: v for k, v in cfg.items() if k != "recent_window_seconds"}
+                save_json(SETTINGS_PATH, to_save)
+                return self._json(200, {**result, "settings": settings().get("client_wifi")})
+
+            if url.path == "/api/hostname":
+                cfg = settings()
+                host_cfg = normalize_hostname_settings(
+                    {
+                        **(cfg.get("lan_hostname") or {}),
+                        **{k: payload[k] for k in ("enabled", "hostname") if k in payload},
+                    }
+                )
+                cfg["lan_hostname"] = host_cfg
+                to_save = {k: v for k, v in cfg.items() if k != "recent_window_seconds"}
+                save_json(SETTINGS_PATH, to_save)
+                applied = ensure_hostname_from_settings(settings())
+                return self._json(200, {"ok": True, "settings": settings().get("lan_hostname"), "applied": applied, "status": hostname_status()})
 
             if url.path == "/api/wigle/credentials":
                 name = str(payload.get("api_name") or "").strip()
@@ -1714,6 +1931,14 @@ def main():
     boot = boot_collection_policy()
     print(f"boot_collection_policy: {boot.get('action')} mode={boot.get('mode')}", flush=True)
 
+    try:
+        host_boot = ensure_hostname_from_settings(settings())
+        print(f"lan_hostname: {host_boot}", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"lan_hostname boot failed: {exc}", flush=True)
+
+    start_client_wifi_poller(settings, apply_mode)
+
     stopped = False
 
     def stop(*_):
@@ -1723,14 +1948,37 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
 
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
-    server.timeout = 0.5
-    print(f"CYT UI: http://{HOST}:{PORT}/ (db={DB_PATH})", flush=True)
+    servers: list[ThreadingHTTPServer] = []
+    for port in PORTS:
+        try:
+            server = ThreadingHTTPServer((HOST, port), Handler)
+            server.timeout = 0.5
+            servers.append(server)
+            print(f"CYT UI listening: http://{HOST}:{port}/ (db={DB_PATH})", flush=True)
+        except OSError as exc:
+            print(f"CYT UI bind failed on {HOST}:{port}: {exc}", flush=True)
+            if port == 80:
+                print(
+                    "hint: port 80 needs CAP_NET_BIND_SERVICE (cyt-ui.service AmbientCapabilities) "
+                    "or set CYT_UI_ALSO_PORT80=0",
+                    flush=True,
+                )
+    if not servers:
+        raise SystemExit("CYT UI: no listen ports available")
+    print(
+        "CYT UI URLs: http://CYT/ · http://CYT.local/ · "
+        + " · ".join(f"http://CYT:{p}/" for p in PORTS)
+        + " (3424 kept for port-forward)",
+        flush=True,
+    )
     try:
         while not stopped:
-            server.handle_request()
+            readable, _, _ = select.select(servers, [], [], 0.5)
+            for server in readable:
+                server.handle_request()
     finally:
-        server.server_close()
+        for server in servers:
+            server.server_close()
 
 
 if __name__ == "__main__":

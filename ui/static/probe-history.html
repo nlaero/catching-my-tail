@@ -32,6 +32,7 @@
         <li><a href="/map">SSID Location Map</a></li>
         <li><a href="/probe-history" aria-current="page">Probe History Log</a></li>
         <li><a href="/regular">Devices Regularly Seen</a></li>
+        <li><a href="/seen">Seen in period</a></li>
         <li><a href="/ignore">Ignore list</a></li>
         <li><a href="/settings">Settings</a></li>
         <li><a href="/help">Operating Instructions</a></li>
@@ -54,6 +55,7 @@
 
   <div class="wrap">
     <h2 class="page-title">Probe history</h2>
+    <p class="hint">Every nonempty <strong>probe / requested SSID</strong> ever seen per MAC. AP beacon SSIDs are not recorded here.</p>
 
     <form class="filter-bar filter-bar-stack" id="filter-bar">
       <label>From
@@ -62,7 +64,7 @@
       <label>To
         <input id="filter-to" type="datetime-local">
       </label>
-      <label>SSID
+      <label>Probe SSID
         <input id="filter-ssid" type="search" placeholder="contains…" autocomplete="off" spellcheck="false">
       </label>
       <label>Status

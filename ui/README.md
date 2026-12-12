@@ -1,27 +1,21 @@
-# CYT UI (:3424)
+# CYT UI
 
-See Project docs `docs/cyt-ui-3424.md` and `docs/cyt-ssid-map.md`.
+LAN UI for Catching My Tail. Listens on port **80** and **3424** when installed with the packaged unit (3424 kept for port-forward). Hostname/mDNS default **CYT** → `http://CYT.local/`.
+
+On a mobile hotspot use `http://CYT.local` (not bare `cyt`) or the Pi DHCP IP shown in Settings → Hostname.
 
 **Boot:** `cyt-ui` + `cyt-serve` enabled. `kismet-cyt` + `cyt-ingest` disabled until a mode is selected (or resumed from `settings.json`).
 
-**Modes:** HOME / MOBILE / TRAVEL. Top **Operating Information** → bottom help.
+**Modes:** HOME / MOBILE / TRAVEL.
 
-**SSID map:** http://10.0.0.85:3424/map — WiGLE multi-pin map. Defaults: ~50 mi + last 1 year (ET), mode location (GPS/home/travel). Fields stay editable. Probe names are clickable.
-
-### WiGLE credentials
+### WiGLE credentials (optional)
 
 ```bash
-# https://wigle.net/account  (login required)
-cp /home/nlaero/cyt/ui/wigle.env.example /home/nlaero/cyt/ui/wigle.env
+cp ui/wigle.env.example ui/wigle.env
 # edit: WIGLE_API_NAME=…  WIGLE_API_TOKEN=…
-chmod 600 /home/nlaero/cyt/ui/wigle.env
+chmod 600 ui/wigle.env
 sudo systemctl restart cyt-ui
 curl -s http://127.0.0.1:3424/api/wigle/status
 ```
 
-Optional: `WIGLE_ENCODED_TOKEN` (base64 of `name:token`). Cache: `/home/nlaero/cyt/wigle_cache/`.
-
-```bash
-sudo systemctl restart cyt-ui
-curl -s http://127.0.0.1:3424/api/health
-```
+Cache dir: `$CYT_HOME/wigle_cache/` (env-overridable).

@@ -1,6 +1,7 @@
 [Unit]
-Description=CYT LAN UI (0.0.0.0:__CYT_UI_PORT__)
-After=network.target
+Description=CYT LAN UI (0.0.0.0:80 and :__CYT_UI_PORT__)
+After=network-online.target avahi-daemon.service
+Wants=network-online.target
 
 [Service]
 Type=simple
@@ -12,10 +13,14 @@ Environment=CYT_DB=__CYT_HOME__/cyt.sqlite3
 Environment=KISMET_LOG_DIR=__KISMET_LOG_DIR__
 Environment=CYT_UI_HOST=0.0.0.0
 Environment=CYT_UI_PORT=__CYT_UI_PORT__
+Environment=CYT_UI_PORTS=80,__CYT_UI_PORT__
 Environment=WIGLE_CACHE_DIR=__CYT_HOME__/wigle_cache
 Environment=WIGLE_ENV_FILE=__CYT_HOME__/ui/wigle.env
 Environment=CYT_OBSERVER=__CYT_OBSERVER__
 EnvironmentFile=-__CYT_HOME__/ui/wigle.env
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_DAC_OVERRIDE
+NoNewPrivileges=false
 ExecStart=__CYT_HOME__/venv/bin/python __CYT_HOME__/ui/app.py
 Restart=always
 RestartSec=5

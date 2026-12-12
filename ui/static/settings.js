@@ -90,6 +90,127 @@ function paintServices(services) {
   box.innerHTML = `<strong>Capture services</strong><div class="services" style="margin:0.4rem 0 0">${pills || "—"}</div>`;
 }
 
+function paintClientWifi(lan) {
+  const statusBox = $("client-wifi-status");
+  const netBox = $("client-wifi-networks");
+  const autoLine = $("client-wifi-auto-line");
+  if (!statusBox || !netBox) return;
+  const st = (lan && lan.wifi) || {};
+  const saved = ((lan && lan.saved && lan.saved.connections) || []);
+  const cfg = (lan && lan.settings) || (window.__clientWifiCfg) || {};
+  const mapped = new Map(((cfg.networks) || []).map((n) => [n.ssid, n]));
+  if ($("wifi-auto-switch")) $("wifi-auto-switch").checked = cfg.auto_switch_mode !== false;
+  if ($("wifi-auto-connect")) $("wifi-auto-connect").checked = cfg.auto_connect !== false;
+
+  const ip = (st.ip4 || []).join(", ") || "—";
+  statusBox.innerHTML =
+    `<strong>Client iface:</strong> <code>${esc(st.iface || "—")}</code> · ${esc(st.driver || "?")}<br>` +
+    `Connected: ${st.connected ? "yes" : "no"}` +
+    (st.ssid ? ` · network <code>${esc(st.ssid)}</code>` : "") +
+    ` · IP ${esc(ip)} · state ${esc(st.state || "—")}` +
+    (st.error ? `<p class="error">${esc(st.error)}</p>` : "");
+
+  const rows = [];
+  const seen = new Set();
+  for (const n of cfg.networks || []) {
+    seen.add(n.ssid);
+    rows.push(n);
+  }
+  for (const conn of saved) {
+    const ssid = conn.ssid || conn.name;
+    if (!ssid || seen.has(ssid)) continue;
+    seen.add(ssid);
+    rows.push({ssid, mode: (mapped.get(ssid) || {}).mode || "", label: "", saved: true, uuid: conn.uuid});
+  }
+
+  const currentSsid = st.connected ? (st.ssid || "") : "";
+  if (!rows.length) {
+    netBox.innerHTML = `<p class="hint">No saved/mapped networks yet. Scan or connect above.</p>`;
+  } else {
+    netBox.innerHTML = `<div class="wifi-saved-list">${rows.map((n) => {
+      const mode = n.mode || "—";
+      const active = currentSsid && n.ssid === currentSsid;
+      const mapBtns = n.mode ? "" : `
+          <button type="button" class="primary wifi-map-home" data-ssid="${esc(n.ssid)}">Map HOME</button>
+          <button type="button" class="primary wifi-map-mobile" data-ssid="${esc(n.ssid)}">Map MOBILE</button>`;
+      const connectBtn = active
+        ? `<button type="button" class="primary" disabled>Connected</button>`
+        : `<button type="button" class="primary wifi-connect" data-ssid="${esc(n.ssid)}">Connect</button>`;
+      return `
+        <div class="ignore-item wifi-saved-item">
+          <span class="ignore-item-main"><code>${esc(n.ssid)}</code> → <strong>${esc(mode)}</strong>${active ? " · in use" : ""}</span>
+          <span class="wifi-item-actions">
+            ${connectBtn}
+            ${mapBtns}
+            <button type="button" class="danger wifi-forget" data-ssid="${esc(n.ssid)}">Forget</button>
+          </span>
+        </div>`;
+    }).join("")}</div>`;
+  }
+
+  const auto = (lan && lan.auto_switch) || {};
+  const join = (lan && lan.auto_join) || {};
+  if (autoLine) {
+    const parts = [];
+    if (join.action) {
+      parts.push(
+        `Auto-join: ${join.action}` +
+          (join.ssid ? ` · ${join.ssid}` : "") +
+          (join.signal != null ? ` (${join.signal}%)` : "")
+      );
+    } else {
+      parts.push("Auto-join: waiting for poller");
+    }
+    if (auto.action) {
+      parts.push(
+        `Auto-switch: ${auto.action}` +
+          (auto.ssid ? ` · ${auto.ssid}` : "") +
+          (auto.mapped_mode ? ` → ${auto.mapped_mode}` : "")
+      );
+    }
+    autoLine.textContent = parts.join(" · ");
+  }
+}
+
+function paintHostname(lan) {
+  const line = $("hostname-status-line");
+  const st = (lan && lan.hostname) || {};
+  const cfg = (lan && lan.settings_hostname) || window.__hostnameCfg || {};
+  if ($("hostname-enabled")) $("hostname-enabled").checked = cfg.enabled !== false;
+  if ($("hostname-value") && cfg.hostname) $("hostname-value").value = cfg.hostname;
+  if (line) {
+    const reach = st.reach || {};
+    const preferred = (reach.preferred || []).join(" · ") || "—";
+    const ips = (st.ip4 || reach.ip4 || []).join(", ") || "—";
+    line.innerHTML =
+      `System: <code>${esc(st.hostname || "—")}</code> · mDNS <code>${esc(st.mdns || "—")}</code> · avahi ${esc(st.avahi || "—")}` +
+      (cfg.enabled === false ? " · advertising disabled in Settings" : "") +
+      `<br>Client IP: <code>${esc(ips)}</code>` +
+      `<br>Open from phone: ${preferred.split(" · ").map((u) => `<code>${esc(u)}</code>`).join(" · ")}` +
+      `<br><span class="hint tiny">${esc(reach.note || "Use CYT.local or the IP — not bare http://cyt")}</span>`;
+  }
+}
+
+async function saveWifiMap(networks, autoSwitch, autoConnect) {
+  await api("/api/settings", {
+    method: "POST",
+    body: JSON.stringify({
+      client_wifi: {
+        auto_switch_mode: autoSwitch,
+        auto_connect: autoConnect !== false,
+        networks,
+      },
+    }),
+  });
+}
+
+function wifiToggles() {
+  return {
+    autoSwitch: $("wifi-auto-switch") ? $("wifi-auto-switch").checked : true,
+    autoConnect: $("wifi-auto-connect") ? $("wifi-auto-connect").checked : true,
+  };
+}
+
 function paintClear(preview, modeId) {
   const warning = $("clear-warning");
   const scope = $("clear-scope-info");
@@ -174,6 +295,21 @@ async function load() {
   paintGps(data.gps || {});
   paintServices(data.services || {});
   paintClear(data.clear_preview, mode && mode.id);
+
+  const lan = data.client_lan || {};
+  window.__clientWifiCfg = (data.settings && data.settings.client_wifi) || {};
+  window.__hostnameCfg = (data.settings && data.settings.lan_hostname) || {};
+    paintClientWifi({
+    wifi: lan.wifi,
+    saved: lan.saved,
+    settings: window.__clientWifiCfg,
+    auto_switch: lan.auto_switch,
+    auto_join: lan.auto_join,
+  });
+  paintHostname({
+    hostname: lan.hostname,
+    settings_hostname: window.__hostnameCfg,
+  });
 
   const wigle = data.wigle || {};
   $("wigle-env-path").textContent = wigle.env_file || "wigle.env";
@@ -308,6 +444,185 @@ $("wigle-test").addEventListener("click", async () => {
 });
 
 $("hw-refresh").addEventListener("click", () => load().catch((err) => toast(err.message, true)));
+
+$("client-wifi-refresh")?.addEventListener("click", () => load().catch((err) => toast(err.message, true)));
+
+$("client-wifi-scan")?.addEventListener("click", async () => {
+  const box = $("client-wifi-scan-list");
+  box.hidden = false;
+  box.textContent = "Scanning (keeps current connection)…";
+  try {
+    const before = await api("/api/client-wifi");
+    const beforeSsid = before.status && before.status.ssid;
+    const data = await api("/api/client-wifi/scan");
+    const after = await api("/api/client-wifi");
+    const afterSsid = after.status && after.status.ssid;
+    const nets = data.networks || [];
+    const still = beforeSsid && beforeSsid === afterSsid
+      ? `Still associated with <code>${esc(afterSsid)}</code>.`
+      : (afterSsid ? `Now on <code>${esc(afterSsid)}</code>.` : "Not associated.");
+    if (!nets.length) {
+      box.innerHTML = `<p class="hint">No networks found on ${esc(data.iface || "client iface")}. ${still}</p>`;
+      return;
+    }
+    const known = new Set();
+    const cfg = window.__clientWifiCfg || {};
+    for (const n of cfg.networks || []) if (n.ssid) known.add(n.ssid);
+    for (const c of ((before.saved && before.saved.connections) || [])) {
+      if (c.ssid) known.add(c.ssid);
+    }
+    box.innerHTML =
+      `<p class="hint">Scan on <code>${esc(data.iface || "")}</code> · ${still}</p>` +
+      `<div class="wifi-scan-list">${nets.map((n) => {
+        const saved = known.has(n.ssid);
+        const connectBtn = n.in_use
+          ? `<button type="button" class="primary" disabled>Connected</button>`
+          : `<button type="button" class="primary wifi-connect" data-ssid="${esc(n.ssid)}"${saved ? "" : ` title="Open network: leave password blank; otherwise fill Password below first"`}>Connect</button>`;
+        return `
+        <div class="ignore-item wifi-scan-item">
+          <span class="ignore-item-main">
+            <code>${esc(n.ssid)}</code> · ${esc(n.signal)}% · ${esc(n.security || "open")}${n.in_use ? " · in use" : ""}${saved ? " · saved" : ""}
+          </span>
+          <span class="wifi-item-actions">
+            ${connectBtn}
+            <button type="button" class="primary wifi-pick" data-ssid="${esc(n.ssid)}">Use</button>
+          </span>
+        </div>`;
+      }).join("")}</div>`;
+  } catch (err) {
+    box.innerHTML = `<p class="error">${esc(err.message)}</p>`;
+  }
+});
+
+$("client-wifi-disconnect")?.addEventListener("click", async () => {
+  try {
+    await api("/api/client-wifi/disconnect", {method: "POST", body: "{}"});
+    toast("Client Wi‑Fi disconnected.");
+    await load();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+$("client-wifi-add-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const ssid = $("wifi-add-ssid").value.trim();
+  const password = $("wifi-add-password").value;
+  const mode = $("wifi-add-mode").value;
+  try {
+    await api("/api/client-wifi/connect", {
+      method: "POST",
+      body: JSON.stringify({ssid, password: password || undefined}),
+    });
+    const cfg = window.__clientWifiCfg || {networks: []};
+    const networks = (cfg.networks || []).filter((n) => n.ssid !== ssid);
+    networks.push({ssid, mode});
+    const toggles = wifiToggles();
+    await saveWifiMap(networks, toggles.autoSwitch, toggles.autoConnect);
+    $("wifi-add-password").value = "";
+    toast(`Connected to ${ssid} and mapped → ${mode}.`);
+    await load();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+async function saveWifiToggles(msg) {
+  try {
+    const cfg = window.__clientWifiCfg || {networks: []};
+    const toggles = wifiToggles();
+    await saveWifiMap(cfg.networks || [], toggles.autoSwitch, toggles.autoConnect);
+    toast(msg);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+$("wifi-auto-switch")?.addEventListener("change", () => saveWifiToggles("Auto-switch setting saved."));
+$("wifi-auto-connect")?.addEventListener("change", () => saveWifiToggles("Auto-connect setting saved."));
+
+async function connectClientWifi(ssid, {password} = {}) {
+  const body = {ssid};
+  if (password) body.password = password;
+  await api("/api/client-wifi/connect", {method: "POST", body: JSON.stringify(body)});
+}
+
+document.addEventListener("click", async (event) => {
+  const pick = event.target.closest(".wifi-pick");
+  if (pick) {
+    $("wifi-add-ssid").value = pick.dataset.ssid || "";
+    $("wifi-add-ssid").focus();
+    return;
+  }
+  const connectBtn = event.target.closest(".wifi-connect");
+  if (connectBtn) {
+    const ssid = connectBtn.dataset.ssid;
+    if (!ssid) return;
+    connectBtn.disabled = true;
+    try {
+      // Prefer password field if it matches this SSID (new/open networks); else NM saved secret.
+      const formSsid = ($("wifi-add-ssid") && $("wifi-add-ssid").value.trim()) || "";
+      const formPass = ($("wifi-add-password") && $("wifi-add-password").value) || "";
+      const password = (formSsid === ssid && formPass) ? formPass : undefined;
+      await connectClientWifi(ssid, {password});
+      if (formPass && formSsid === ssid) $("wifi-add-password").value = "";
+      toast(`Connected to ${ssid}.`);
+      await load();
+    } catch (err) {
+      toast(err.message, true);
+      connectBtn.disabled = false;
+    }
+    return;
+  }
+  const forget = event.target.closest(".wifi-forget");
+  if (forget) {
+    const ssid = forget.dataset.ssid;
+    if (!confirm(`Forget network “${ssid}” on the client radio?`)) return;
+    try {
+      await api("/api/client-wifi/forget", {method: "POST", body: JSON.stringify({ssid})});
+      toast(`Forgot ${ssid}.`);
+      await load();
+    } catch (err) {
+      toast(err.message, true);
+    }
+    return;
+  }
+  const mapHome = event.target.closest(".wifi-map-home");
+  const mapMobile = event.target.closest(".wifi-map-mobile");
+  const mapBtn = mapHome || mapMobile;
+  if (mapBtn) {
+    const ssid = mapBtn.dataset.ssid;
+    const mode = mapHome ? "HOME" : "MOBILE";
+    try {
+      const cfg = window.__clientWifiCfg || {networks: []};
+      const networks = (cfg.networks || []).filter((n) => n.ssid !== ssid);
+      networks.push({ssid, mode});
+      const toggles = wifiToggles();
+      await saveWifiMap(networks, toggles.autoSwitch, toggles.autoConnect);
+      toast(`Mapped ${ssid} → ${mode}.`);
+      await load();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+});
+
+$("hostname-form")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    await api("/api/hostname", {
+      method: "POST",
+      body: JSON.stringify({
+        enabled: $("hostname-enabled").checked,
+        hostname: $("hostname-value").value.trim() || "CYT",
+      }),
+    });
+    toast("Hostname settings applied.");
+    await load();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
 
 async function runClear(scope) {
   const phrase = $("clear-phrase").textContent.trim();

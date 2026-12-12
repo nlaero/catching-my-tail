@@ -32,7 +32,7 @@ function historyLink(kind, key) {
   a.href = historyHref(kind, key);
   a.textContent = "History";
   a.title = kind === "ssid"
-    ? `Calendar & patterns for SSID ${key}`
+    ? `Calendar & patterns for probe SSID ${key}`
     : `Calendar & patterns for ${key}`;
   return a;
 }
@@ -42,7 +42,7 @@ function ssidLink(ssid) {
   a.className = "ssid-link";
   a.href = ssidMapHref(ssid);
   a.textContent = ssid;
-  a.title = `Map WiGLE locations for ${ssid}`;
+  a.title = `Map WiGLE locations for probe SSID ${ssid}`;
   return a;
 }
 
@@ -170,26 +170,21 @@ function renderDevices(devices, nowSec) {
   for (const device of devices) {
     const status = deviceStatus(device, nowSec);
     const el = document.createElement("article");
-    el.className = `row probe-row status-${status}${device.ignored ? " ignored" : ""}`;
+    el.className = `row list-row probe-row status-${status}${device.ignored ? " ignored" : ""}`;
 
-    const top = document.createElement("div");
-    top.className = "row-top";
-    const left = document.createElement("div");
+    const main = document.createElement("div");
+    main.className = "list-row-main";
 
     const ident = document.createElement("div");
     ident.className = `ident status-text-${status}`;
     ident.append(document.createTextNode(device.address || "—"));
-    if (device.address) {
-      ident.append(document.createTextNode(" "));
-      ident.append(historyLink("mac", device.address));
-    }
-    left.append(ident);
+    main.append(ident);
 
     if (device.vendor) {
       const vendor = document.createElement("div");
       vendor.className = "vendor";
       vendor.textContent = device.vendor;
-      left.append(vendor);
+      main.append(vendor);
     }
 
     const seen = document.createElement("div");
@@ -197,12 +192,12 @@ function renderDevices(devices, nowSec) {
     seen.textContent =
       `First seen ${when(device.first_seen)} · Last seen ${when(device.last_seen)} · ` +
       `${device.ssid_count} SSID(s) · ${device.probe_events} probe events (hits)`;
-    left.append(seen);
+    main.append(seen);
 
     const probes = document.createElement("div");
     probes.className = "detail probe-line";
     appendProbeNames(probes, device.ssid_names, "All probes: ");
-    left.append(probes);
+    main.append(probes);
 
     const list = document.createElement("ul");
     list.className = "ssid-list";
@@ -226,14 +221,26 @@ function renderDevices(devices, nowSec) {
       li.append(small);
       list.append(li);
     }
-    left.append(list);
-    top.append(left);
+    main.append(list);
 
+    const side = document.createElement("div");
+    side.className = "list-row-side";
     const badge = document.createElement("span");
     badge.className = `badge status-badge-${status}`;
     badge.textContent = status;
-    top.append(badge);
-    el.append(top);
+    side.append(badge);
+    if (device.address) {
+      const actions = document.createElement("div");
+      actions.className = "list-row-actions";
+      const hist = document.createElement("a");
+      hist.className = "primary btn";
+      hist.href = historyHref("mac", device.address);
+      hist.textContent = "History";
+      actions.append(hist);
+      side.append(actions);
+    }
+
+    el.append(main, side);
     box.append(el);
   }
 }
