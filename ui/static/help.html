@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1410">
+  <title>Operating Instructions · Catching Your Tail</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header" id="site-header">
+    <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu">
+      <span class="nav-toggle-bars" aria-hidden="true"></span>
+    </button>
+    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail</a></h1>
+  </header>
+
+  <div class="nav-backdrop is-closed" id="nav-backdrop" aria-hidden="true"></div>
+
+  <nav class="site-nav is-closed" id="site-nav" aria-label="Site" aria-hidden="true">
+    <div class="site-nav-head">
+      <p class="site-nav-title">Menu</p>
+      <button type="button" class="nav-close" id="nav-close" aria-label="Close menu">×</button>
+    </div>
+
+    <section class="nav-block">
+      <h2 class="nav-heading">Mode</h2>
+      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
+    </section>
+
+    <ul class="site-nav-list">
+      <li><a href="/">Live UI</a></li>
+      <li><a href="/map">SSID Location Map</a></li>
+      <li><a href="/probe-history">Probe History Log</a></li>
+      <li><a href="/settings">Settings</a></li>
+      <li><a href="/help" aria-current="page">Operating Instructions</a></li>
+    </ul>
+
+    <section class="nav-block">
+      <h2 class="nav-heading">Connection status</h2>
+      <div class="services" id="services" aria-label="Service status"></div>
+      <div class="gps-status" id="gps-status" aria-label="GPS status"></div>
+      <div class="meta" id="meta"></div>
+    </section>
+  </nav>
+
+  <div class="wrap page-help">
+    <h2>Operating Instructions</h2>
+    <h3>Active mode</h3>
+    <p class="mode-blurb" id="mode-blurb">Loading…</p>
+    <h3>All modes</h3>
+    <div id="mode-blurbs"></div>
+    <h3>How data works</h3>
+    <p class="hint" id="data-help"></p>
+    <p class="hint" id="session-help"></p>
+    <h3>GPS and alerts</h3>
+    <p class="hint" id="gps-alert-help">
+      Time-bucket alerts always work in every mode. In MOBILE, when a hardware GPS track is
+      active (gpsd / USB receiver — not browser geolocation), devices seen at two or more
+      places separated by the configured multi-location distance (default 10 miles) are
+      boosted above time-only alerts. Change the miles under Mode when MOBILE is selected.
+      Browser GPS is used for map defaults only and does not arm multi-location boosting.
+    </p>
+    <footer>
+      <p><a href="/">← Back to live UI</a></p>
+    </footer>
+  </div>
+  <script src="/chrome.js"></script>
+  <script src="/gps-status.js"></script>
+  <script src="/nav-status.js"></script>
+  <script src="/help.js"></script>
+</body>
+</html>

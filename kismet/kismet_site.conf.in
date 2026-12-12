@@ -1,0 +1,11 @@
+# CYT Kismet site overrides — install as /etc/kismet/kismet_site.conf
+# Dual-radio: use a dedicated USB monitor iface (NOT your LAN/wifi client iface).
+# Placeholder __KISMET_SOURCE__ defaults to wlan1; change to your monitor-capable iface.
+
+source=__KISMET_SOURCE__:name=usb-mon,type=linuxwifi
+log_prefix=__KISMET_LOG_DIR__/
+log_title=cyt
+log_types=kismet
+kis_log_packets=true
+kis_log_devices=true
+httpd_bind_address=127.0.0.1

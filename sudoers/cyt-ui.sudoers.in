@@ -1,0 +1,21 @@
+# Allow the CYT LAN UI user to retarget cyt-ingest --session and bounce capture services.
+# Install as /etc/sudoers.d/cyt-ui (mode 0440). Validate with: visudo -cf /etc/sudoers.d/cyt-ui
+#
+# Placeholders: __CYT_USER__, __CYT_HOME__
+
+__CYT_USER__ ALL=(root) NOPASSWD: /bin/cp __CYT_HOME__/ui/.cyt-ingest.service.tmp /etc/systemd/system/cyt-ingest.service
+__CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/cp __CYT_HOME__/ui/.cyt-ingest.service.tmp /etc/systemd/system/cyt-ingest.service
+__CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl daemon-reload
+__CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl daemon-reload
+__CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl restart cyt-ingest
+__CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl restart cyt-ingest
+__CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl stop cyt-ingest
+__CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl stop cyt-ingest
+__CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl start cyt-ingest
+__CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl start cyt-ingest
+__CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl restart kismet-cyt
+__CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl restart kismet-cyt
+__CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl stop kismet-cyt
+__CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl stop kismet-cyt
+__CYT_USER__ ALL=(root) NOPASSWD: /bin/systemctl start kismet-cyt
+__CYT_USER__ ALL=(root) NOPASSWD: /usr/bin/systemctl start kismet-cyt

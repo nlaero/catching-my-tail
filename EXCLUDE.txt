@@ -1,0 +1,30 @@
+# Intentionally NOT shipped (personal / runtime / secrets)
+
+Runtime databases & tracks
+  cyt.sqlite3*
+  probe_history.sqlite3
+  gps_track.jsonl
+  *.kismet (Kismet log DBs)
+
+Operator-local config
+  settings.json
+  map_locations.json
+  ignored_ssids.json
+  wigle.env
+  .cyt-ingest.service.tmp
+
+Caches & build artifacts
+  wigle_cache/
+  kismet_logs/
+  __pycache__/
+  *.pyc
+  .venv/
+  venv/
+
+Host-specific systemd / sudoers (use templates instead)
+  Absolute /home/<user>/… paths baked as required defaults
+  Live /etc/systemd/system/cyt-*.service
+  Live /etc/sudoers.d/cyt-ui
+  Live /etc/kismet/kismet_site.conf
+
+Upstream research trees, notes, credentials, and home paths are excluded.

@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1410">
+  <title>Settings · Catching Your Tail</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header" id="site-header">
+    <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu">
+      <span class="nav-toggle-bars" aria-hidden="true"></span>
+    </button>
+    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail</a></h1>
+  </header>
+
+  <div class="nav-backdrop is-closed" id="nav-backdrop" aria-hidden="true"></div>
+
+  <nav class="site-nav is-closed" id="site-nav" aria-label="Site" aria-hidden="true">
+    <div class="site-nav-head">
+      <p class="site-nav-title">Menu</p>
+      <button type="button" class="nav-close" id="nav-close" aria-label="Close menu">×</button>
+    </div>
+
+    <section class="nav-block">
+      <h2 class="nav-heading">Mode</h2>
+      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
+    </section>
+
+    <ul class="site-nav-list">
+      <li><a href="/">Live UI</a></li>
+      <li><a href="/map">SSID Location Map</a></li>
+      <li><a href="/probe-history">Probe History Log</a></li>
+      <li><a href="/settings" aria-current="page">Settings</a></li>
+      <li><a href="/help">Operating Instructions</a></li>
+    </ul>
+
+    <section class="nav-block">
+      <h2 class="nav-heading">Connection status</h2>
+      <div class="services" id="services" aria-label="Service status"></div>
+      <div class="gps-status" id="gps-status" aria-label="GPS status"></div>
+      <div class="meta" id="meta"></div>
+    </section>
+  </nav>
+
+  <div class="wrap page-settings">
+    <h2 class="page-title">Settings</h2>
+    <p class="hint">Organized by function. Secrets (WiGLE token) are never shown in full. Paths are env-overridable for later packaging.</p>
+    <p id="settings-error" class="error" hidden></p>
+    <p id="settings-toast" class="hint" hidden></p>
+
+    <nav class="settings-toc" aria-label="Settings sections">
+      <a href="#sec-location">Location</a>
+      <a href="#sec-hardware">Radios / hardware</a>
+      <a href="#sec-modes">Modes</a>
+      <a href="#sec-wigle">WiGLE</a>
+      <a href="#sec-other">Other</a>
+    </nav>
+
+    <section class="settings-section" id="sec-location">
+      <h3>Location</h3>
+      <form id="home-form" class="stack-form">
+        <label>Home address (persistent)
+          <input id="home-address" name="address" type="text" autocomplete="street-address" placeholder="123 Main St, City, ST">
+        </label>
+        <p class="hint" id="home-current"></p>
+        <button type="submit" class="primary">Save home</button>
+      </form>
+      <form id="travel-form" class="stack-form" style="margin-top:1rem">
+        <label>Travel stay address
+          <input id="travel-address" name="address" type="text" autocomplete="street-address" placeholder="Hotel / Airbnb address">
+        </label>
+        <p class="hint" id="travel-current"></p>
+        <div class="actions">
+          <button type="submit" class="primary">Save travel stay</button>
+          <button type="button" class="danger" id="travel-clear-loc">Clear travel location</button>
+        </div>
+      </form>
+      <form id="geo-miles-form" class="stack-form" style="margin-top:1rem">
+        <label>MOBILE multi-location distance (miles)
+          <input id="geo-miles" name="miles" type="number" min="1" max="500" step="1" value="10">
+        </label>
+        <p class="hint">When a USB/gpsd hardware GPS track is active, prefer devices seen at ≥2 places this far apart. Browser GPS does not arm this.</p>
+        <button type="submit" class="primary">Save distance</button>
+      </form>
+    </section>
+
+    <section class="settings-section" id="sec-hardware">
+      <h3>Radios / hardware</h3>
+      <div id="wifi-status" class="panel"></div>
+      <div id="gps-hw-status" class="panel" style="margin-top:0.75rem"></div>
+      <div id="services-panel" class="panel" style="margin-top:0.75rem"></div>
+      <button type="button" class="primary" id="hw-refresh">Refresh hardware</button>
+    </section>
+
+    <section class="settings-section" id="sec-modes">
+      <h3>Modes / analysis thresholds</h3>
+      <p class="hint">Active mode: <strong id="active-mode">—</strong>. Switching mode in the hamburger applies that mode’s presets; you can fine-tune here afterward.</p>
+      <form id="thresholds-form" class="stack-form inline settings">
+        <label>Window (seconds)
+          <input name="window_seconds" type="number" min="60" max="86400" step="60">
+        </label>
+        <label>Bucket (seconds)
+          <input name="bucket_seconds" type="number" min="1" step="1">
+        </label>
+        <label>Min buckets
+          <input name="min_buckets" type="number" min="2" step="1">
+        </label>
+        <label>Min span (seconds)
+          <input name="min_span_seconds" type="number" min="1" step="1">
+        </label>
+        <label class="check">
+          <input name="ssid_recurrence" type="checkbox">
+          Directed SSID recurrence
+        </label>
+        <label>Default sort
+          <select name="sort">
+            <option value="last_seen">Last seen (newest)</option>
+            <option value="most_seen">Most seen (hits)</option>
+            <option value="first_seen">First seen (earliest)</option>
+            <option value="buckets">Most time buckets</option>
+          </select>
+        </label>
+        <button type="submit" class="primary">Save thresholds</button>
+      </form>
+      <div class="mode-preset-ref" id="mode-preset-ref"></div>
+    </section>
+
+    <section class="settings-section" id="sec-wigle">
+      <h3>WiGLE</h3>
+      <p class="hint">Credentials write to <code id="wigle-env-path">wigle.env</code> (mode 0600). Token is never echoed back in full.</p>
+      <p class="hint" id="wigle-status-line"></p>
+      <form id="wigle-form" class="stack-form">
+        <label>API name
+          <input id="wigle-name" name="api_name" type="text" autocomplete="username" required>
+        </label>
+        <label>API token
+          <input id="wigle-token" name="api_token" type="password" autocomplete="new-password" placeholder="leave blank to keep saved token">
+        </label>
+        <div class="actions">
+          <button type="submit" class="primary">Save credentials</button>
+          <button type="button" class="primary" id="wigle-test">Test connection</button>
+        </div>
+      </form>
+      <p class="hint" id="wigle-test-result" hidden></p>
+      <p class="hint"><a href="https://wigle.net/account" target="_blank" rel="noopener">wigle.net/account</a> · <a href="https://wigle.net/eula.html" target="_blank" rel="noopener">EULA</a></p>
+    </section>
+
+    <section class="settings-section" id="sec-other">
+      <h3>Other</h3>
+      <p class="hint">Display timezone: <strong id="display-tz">America/New_York</strong></p>
+      <p class="hint" id="oui-note"></p>
+      <p class="hint" id="retention-note"></p>
+
+      <h4>Ignore / known</h4>
+      <form class="inline mac" id="known-form">
+        <label>Protocol
+          <select name="protocol">
+            <option value="wifi">wifi</option>
+            <option value="ble">ble</option>
+          </select>
+        </label>
+        <label>MAC
+          <input name="address" type="text" placeholder="AA:BB:CC:DD:EE:FF" required autocomplete="off" spellcheck="false">
+        </label>
+        <label>Label
+          <input name="label" type="text" placeholder="optional" autocomplete="off">
+        </label>
+        <button class="primary" type="submit">Ignore MAC</button>
+      </form>
+      <form class="inline ssid" id="ssid-form" style="margin-top:0.75rem">
+        <label>SSID
+          <input name="ssid" type="text" placeholder="HomeNetwork" required autocomplete="off">
+        </label>
+        <button class="primary" type="submit">Ignore SSID</button>
+      </form>
+      <div class="actions" style="margin-top:0.65rem">
+        <button type="button" class="primary" id="ignore-export">Export ignore lists (JSON)</button>
+        <button type="button" class="primary" id="baseline-btn">Ignore all currently seen</button>
+      </div>
+      <p class="hint" id="baseline-status" hidden></p>
+      <div id="known-list" style="margin-top:1rem"></div>
+
+      <h4>Clear travel data</h4>
+      <div class="clear-box" id="clear-box">
+        <p class="hint" id="clear-warning">Available in TRAVEL mode (or use Full wipe carefully).</p>
+        <p class="hint" id="clear-scope-info"></p>
+        <label>Type <strong id="clear-phrase">CLEAR TRAVEL</strong> to confirm
+          <input id="clear-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="CLEAR TRAVEL">
+        </label>
+        <div class="actions" style="margin-top:0.65rem">
+          <button type="button" class="danger" id="clear-session-btn">Clear travel session</button>
+          <button type="button" class="danger" id="clear-all-btn">Full wipe (all CYT + Kismet logs)</button>
+        </div>
+        <p class="hint" id="clear-status" hidden></p>
+      </div>
+
+      <h4>Paths</h4>
+      <pre class="paths" id="paths-block"></pre>
+    </section>
+
+    <footer>
+      <p><a href="/">← Back to live UI</a></p>
+    </footer>
+  </div>
+  <script src="/chrome.js"></script>
+  <script src="/gps-status.js"></script>
+  <script src="/nav-status.js"></script>
+  <script src="/settings.js"></script>
+</body>
+</html>

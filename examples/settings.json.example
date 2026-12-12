@@ -1,0 +1,7 @@
+{
+  "mode": null,
+  "window_minutes": 60,
+  "max_events": 100000,
+  "prune_days": 30,
+  "mobile_geo_separation_miles": 10
+}

@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1410">
+  <title>SSID map · Catching Your Tail</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+        integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+</head>
+<body>
+  <header class="site-header" id="site-header">
+    <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu">
+      <span class="nav-toggle-bars" aria-hidden="true"></span>
+    </button>
+    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail</a></h1>
+  </header>
+
+  <div class="nav-backdrop is-closed" id="nav-backdrop" aria-hidden="true"></div>
+
+  <nav class="site-nav is-closed" id="site-nav" aria-label="Site" aria-hidden="true">
+    <div class="site-nav-head">
+      <p class="site-nav-title">Menu</p>
+      <button type="button" class="nav-close" id="nav-close" aria-label="Close menu">×</button>
+    </div>
+
+    <section class="nav-block">
+      <h2 class="nav-heading">Mode</h2>
+      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
+    </section>
+
+    <ul class="site-nav-list">
+      <li><a href="/">Live UI</a></li>
+      <li><a href="/map" aria-current="page">SSID Location Map</a></li>
+      <li><a href="/probe-history">Probe History Log</a></li>
+      <li><a href="/settings">Settings</a></li>
+      <li><a href="/help">Operating Instructions</a></li>
+    </ul>
+
+    <section class="nav-block">
+      <h2 class="nav-heading">Connection status</h2>
+      <div class="services" id="services" aria-label="Service status"></div>
+      <div class="gps-status" id="gps-status" aria-label="GPS status"></div>
+      <div class="meta" id="meta"></div>
+    </section>
+  </nav>
+
+  <div class="wrap map-page">
+    <header class="map-header">
+      <div>
+        <h2>WiGLE SSID map</h2>
+        <p class="hint">
+          Plots matching networks from WiGLE’s public database.
+          Defaults: ~50 mi around mode location + last 1 year (America/New_York) — change any field before searching.
+        </p>
+      </div>
+      <div id="cred-pill" class="pill bad">Checking WiGLE credentials…</div>
+    </header>
+
+    <p id="mode-loc" class="hint map-mode-loc"></p>
+
+    <div id="loc-prompt" class="loc-prompt" hidden>
+      <strong id="loc-prompt-title">Location needed</strong>
+      <p id="loc-prompt-hint" class="hint"></p>
+      <form id="loc-form" class="loc-form">
+        <label>
+          Address
+          <input id="loc-address" type="text" required autocomplete="street-address" placeholder="123 Main St, City, ST">
+        </label>
+        <button type="submit" id="loc-save-btn">Save location</button>
+      </form>
+      <p id="loc-prompt-error" class="error" hidden></p>
+    </div>
+
+    <form id="map-form" class="map-form">
+      <label>
+        SSID
+        <input id="ssid" name="ssid" type="text" required maxlength="32" autocomplete="off" placeholder="Exact SSID">
+      </label>
+      <label>
+        From (America/New_York)
+        <input id="date-from" name="from" type="date">
+      </label>
+      <label>
+        To (America/New_York)
+        <input id="date-to" name="to" type="date">
+      </label>
+      <label>
+        Radius (miles)
+        <input id="radius" name="radius" type="number" min="1" max="500" step="1" value="50">
+      </label>
+      <label class="check">
+        <input id="force" name="force" type="checkbox">
+        Bypass cache
+      </label>
+      <button type="submit" id="search-btn">Search &amp; map</button>
+    </form>
+
+    <p class="hint tiny" id="center-line">Search center: not set yet</p>
+
+    <div id="loading" class="map-loading" hidden aria-live="polite">
+      <span class="spinner" aria-hidden="true"></span>
+      <div>
+        <strong id="loading-title">Searching WiGLE…</strong>
+        <p id="loading-detail" class="hint">Starting…</p>
+      </div>
+    </div>
+
+    <p id="status" class="hint map-status"></p>
+    <p id="empty" class="map-empty" hidden role="status">No results found.</p>
+    <p id="error" class="error" hidden role="alert"></p>
+
+    <div id="map" class="ssid-map" role="region" aria-label="SSID locations map"></div>
+
+    <section class="map-meta">
+      <h2>Results</h2>
+      <p id="summary" class="hint">Enter an SSID (or click a probe name on the main UI) to load pins.</p>
+      <ul id="pin-list" class="pin-list"></ul>
+      <p class="hint tiny">
+        Cache/locations: see Settings → Paths ·
+        Auth: <code>WIGLE_API_NAME</code> + <code>WIGLE_API_TOKEN</code>
+        · <a href="https://wigle.net/account" rel="noopener" target="_blank">wigle.net/account</a>
+        · <a href="https://wigle.net/eula.html" rel="noopener" target="_blank">EULA</a>
+      </p>
+    </section>
+  </div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+          integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script src="/chrome.js"></script>
+  <script src="/gps-status.js"></script>
+  <script src="/nav-status.js"></script>
+  <script src="/map.js"></script>
+</body>
+</html>

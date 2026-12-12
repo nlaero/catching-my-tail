@@ -1,0 +1,18 @@
+[Unit]
+Description=CYT-NG ingest (follow Kismet logs)
+After=kismet-cyt.service
+Wants=kismet-cyt.service
+
+[Service]
+Type=simple
+User=__CYT_USER__
+Group=__CYT_GROUP__
+WorkingDirectory=__CYT_HOME__/cyt-core
+Environment=CYT_HOME=__CYT_HOME__
+# Mode switching (HOME/MOBILE/TRAVEL) rewrites --session via the LAN UI + sudoers helper.
+ExecStart=__CYT_HOME__/venv/bin/cyt ingest "__KISMET_LOG_DIR__/*.kismet" --db __CYT_HOME__/cyt.sqlite3 --session home --observer __CYT_OBSERVER__ --follow
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

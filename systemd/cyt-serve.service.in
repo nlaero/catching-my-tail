@@ -1,0 +1,16 @@
+[Unit]
+Description=CYT-NG dashboard (127.0.0.1:8765)
+After=network.target
+
+[Service]
+Type=simple
+User=__CYT_USER__
+Group=__CYT_GROUP__
+WorkingDirectory=__CYT_HOME__/cyt-core
+Environment=CYT_HOME=__CYT_HOME__
+ExecStart=__CYT_HOME__/venv/bin/cyt serve --db __CYT_HOME__/cyt.sqlite3 --port 8765 --ssid-recurrence
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

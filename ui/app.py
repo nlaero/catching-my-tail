@@ -1,0 +1,1484 @@
+#!/usr/bin/env python3
+"""LAN-facing CYT UI on :3424 — wraps the same SQLite store as cyt-serve."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import sqlite3
+import subprocess
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+
+from cyt_core.model import Rules, address as normalize_mac
+from cyt_core.store import Store
+
+from history import attach_history, list_sessions
+from oui import enrich_mac_fields, load_manuf, manuf_source
+from probe_history import list_probe_devices, probes_for_addresses, sync_from_cyt
+from map_locations import (
+    clear_travel_location,
+    get_home,
+    get_travel,
+    location_defaults,
+    set_home,
+    set_travel,
+)
+from gps_track import (
+    DEFAULT_GEO_MILES,
+    annotate_geo_alerts,
+    clamp_geo_miles,
+    miles_to_meters,
+    poll_and_record_hardware,
+    report_mobile_geotagged,
+    track_status,
+)
+from wigle import (
+    credential_status as wigle_credential_status,
+    save_credentials as wigle_save_credentials,
+    search_progress as wigle_search_progress,
+    search_ssid as wigle_search_ssid,
+    test_credentials as wigle_test_credentials,
+)
+from hardware import hardware_status
+
+ROOT = Path(__file__).resolve().parent
+# Portable defaults: prefer env; otherwise CYT_HOME (parent of ui/) or ../ next to this tree.
+CYT_HOME = Path(os.environ.get("CYT_HOME", str(ROOT.parent)))
+DB_PATH = Path(os.environ.get("CYT_DB", str(CYT_HOME / "cyt.sqlite3")))
+KISMET_LOG_DIR = Path(os.environ.get("KISMET_LOG_DIR", str(CYT_HOME / "kismet_logs")))
+INGEST_UNIT = Path(os.environ.get("CYT_INGEST_UNIT", "/etc/systemd/system/cyt-ingest.service"))
+SETTINGS_PATH = Path(os.environ.get("CYT_SETTINGS", str(ROOT / "settings.json")))
+IGNORED_SSIDS_PATH = Path(os.environ.get("CYT_IGNORED_SSIDS", str(ROOT / "ignored_ssids.json")))
+STATIC = ROOT / "static"
+HOST = os.environ.get("CYT_UI_HOST", "0.0.0.0")
+PORT = int(os.environ.get("CYT_UI_PORT", "3424"))
+OBSERVER_DEFAULT = os.environ.get("CYT_OBSERVER", "cyt-pi")
+SERVICES = ("kismet-cyt", "cyt-ingest", "cyt-serve", "cyt-ui")
+SORT_OPTIONS = ("last_seen", "most_seen", "first_seen", "buckets")
+MODE_OPTIONS = ("MOBILE", "HOME", "TRAVEL")
+DISPLAY_TZ = ZoneInfo("America/New_York")
+CLEAR_TRAVEL_PHRASE = "CLEAR TRAVEL"
+SHARED_LEGACY_SESSIONS = {"trip-001", "home", "mobile"}
+
+# Tuned presets: analysis is always window-scoped against cyt.sqlite3.
+MODES = {
+    "MOBILE": {
+        "label": "Mobile",
+        "window_seconds": 1500,       # 25 min
+        "bucket_seconds": 300,        # 5 min
+        "min_buckets": 3,
+        "min_span_seconds": 600,      # 10 min
+        "ssid_recurrence": True,
+        "sort": "last_seen",
+        "show_baseline": False,
+        "show_clear_trip": False,
+        "history": True,
+        "blurb": (
+            "On the move: ~25 min window with 5 min buckets for classic follow detection. "
+            "Time-bucket alerts always fire; with a USB/gpsd hardware GPS track, devices seen at "
+            "≥2 places ≥ multi-location miles apart (default 10, editable in menu) are boosted. "
+            "Browser GPS is for the map only and does not arm that boost. "
+            "Rows also flag identifiers seen on earlier days/sessions."
+        ),
+    },
+    "HOME": {
+        "label": "Home",
+        "window_seconds": 14400,      # 4 h
+        "bucket_seconds": 900,        # 15 min
+        "min_buckets": 4,
+        "min_span_seconds": 3600,     # 1 h
+        "ssid_recurrence": True,
+        "sort": "last_seen",
+        "show_baseline": True,
+        "show_clear_trip": False,
+        "history": True,
+        "blurb": (
+            "At home: 4 h window with higher thresholds so only new lingerers alert after you baseline. "
+            "Use Ignore all currently seen once your usual devices settle, then watch for newcomers. "
+            "Cross-day history flags devices/SSIDs seen on prior trips."
+        ),
+    },
+    "TRAVEL": {
+        "label": "Travel",
+        # Stationary nearby / room scan — not car-follow.
+        "window_seconds": 2700,       # 45 min
+        "bucket_seconds": 120,        # 2 min
+        "min_buckets": 3,
+        "min_span_seconds": 360,      # 6 min
+        "ssid_recurrence": True,
+        "sort": "most_seen",
+        "show_baseline": True,
+        "show_clear_trip": True,
+        "history": False,
+        "blurb": (
+            "Hotel / Airbnb nearby scan: find what is around you (persistent transmitters, "
+            "possible cameras), not multi-day follow detection. 45 min window, 2 min buckets, "
+            "sorted by most seen. Baseline the room, then Clear trip data when you leave."
+        ),
+    },
+}
+
+# Placeholder analysis defaults until a mode is chosen (mode itself starts unset).
+DEFAULT_SETTINGS = {
+    "mode": None,
+    "ingest_session": None,
+    "travel_session": None,
+    "window_seconds": 1500,
+    "bucket_seconds": 300,
+    "min_buckets": 3,
+    "min_span_seconds": 600,
+    "ssid_recurrence": True,
+    "sort": "last_seen",
+    # MOBILE: prefer devices seen at ≥2 places this many miles apart (hardware GPS only).
+    "mobile_geo_separation_miles": DEFAULT_GEO_MILES,
+}
+
+DATA_HELP = (
+    "Collection does not start on a fresh boot until you pick HOME, MOBILE, or TRAVEL. "
+    "If a mode is already saved in settings.json, cyt-ui resumes that mode on start "
+    "(starts kismet-cyt + cyt-ingest with the matching session). "
+    f"Observations live in {DB_PATH} and persist across days and reboots "
+    "(until prune / max_events / Clear trip data). Live recurrence alerts stay window-scoped and "
+    "are decided by time buckets + span — not by GPS location (Kismet ingest does not attach positions). "
+    "HOME/MOBILE also flag identifiers seen before the window (“also seen N days ago / prior session”). "
+    "Modes retarget cyt-ingest --session (home / mobile / travel-…). "
+    "TRAVEL is a disposable stay: use Clear trip data to wipe that travel session’s CYT rows and "
+    "related Kismet logs without erasing home/mobile history when sessions are isolated. "
+    "The known/ignore list is durable unless you remove entries."
+)
+
+SESSION_HELP = (
+    "cyt-ui and cyt-serve start on boot so the LAN UI is reachable. kismet-cyt and cyt-ingest "
+    "are not enabled for multi-user boot — they start when a mode is selected or resumed. "
+    "Switching modes updates cyt-ingest’s --session (home, mobile, or travel-YYYYMMDD-HHMM)."
+)
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def save_json(path: Path, data) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
+
+
+def settings() -> dict:
+    data = {**DEFAULT_SETTINGS, **load_json(SETTINGS_PATH, {})}
+    data["window_seconds"] = float(data["window_seconds"])
+    data["bucket_seconds"] = float(data["bucket_seconds"])
+    data["min_buckets"] = int(data["min_buckets"])
+    data["min_span_seconds"] = float(data["min_span_seconds"])
+    data["ssid_recurrence"] = bool(data["ssid_recurrence"])
+    try:
+        data["mobile_geo_separation_miles"] = clamp_geo_miles(
+            data.get("mobile_geo_separation_miles", DEFAULT_GEO_MILES)
+        )
+    except ValueError:
+        data["mobile_geo_separation_miles"] = DEFAULT_GEO_MILES
+    sort = str(data.get("sort") or "last_seen")
+    data["sort"] = sort if sort in SORT_OPTIONS else "last_seen"
+    raw_mode = data.get("mode")
+    if raw_mode is None or str(raw_mode).strip() == "" or str(raw_mode).upper() in {"NONE", "NULL"}:
+        data["mode"] = None
+    else:
+        mode = str(raw_mode).upper()
+        data["mode"] = mode if mode in MODE_OPTIONS else None
+    ingest = data.get("ingest_session")
+    data["ingest_session"] = str(ingest) if ingest else None
+    travel = data.get("travel_session")
+    data["travel_session"] = str(travel) if travel else None
+    data["mode_selected"] = data["mode"] is not None
+    return data
+
+
+def mode_public(mode_id: str | None = None) -> dict | None:
+    cfg = settings()
+    mid = mode_id if mode_id is not None else cfg.get("mode")
+    if mid is None or str(mid).strip() == "":
+        return None
+    mid = str(mid).upper()
+    if mid not in MODES:
+        return None
+    preset = MODES[mid]
+    return {
+        "id": mid,
+        "label": preset["label"],
+        "blurb": preset["blurb"],
+        "show_baseline": preset["show_baseline"],
+        "show_clear_trip": preset.get("show_clear_trip", False),
+        "history": preset.get("history", True),
+        "travel_session": cfg.get("travel_session"),
+        "ingest_session": cfg.get("ingest_session"),
+        "clear_confirm_phrase": CLEAR_TRAVEL_PHRASE if mid == "TRAVEL" else None,
+        "mobile_geo_separation_miles": cfg.get("mobile_geo_separation_miles", DEFAULT_GEO_MILES),
+        "preset": {
+            "window_seconds": preset["window_seconds"],
+            "bucket_seconds": preset["bucket_seconds"],
+            "min_buckets": preset["min_buckets"],
+            "min_span_seconds": preset["min_span_seconds"],
+            "ssid_recurrence": preset["ssid_recurrence"],
+            "sort": preset["sort"],
+        },
+    }
+
+
+def _systemctl(action: str, unit: str) -> dict:
+    info = {"action": action, "unit": unit, "ok": False, "error": None}
+    for binary in ("/bin/systemctl", "/usr/bin/systemctl"):
+        proc = subprocess.run(
+            ["sudo", "-n", binary, action, unit],
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        if proc.returncode == 0:
+            info["ok"] = True
+            return info
+        info["error"] = (proc.stderr or proc.stdout or f"{binary} failed").strip()
+    return info
+
+
+def stop_collection() -> dict:
+    """Stop ingest + Kismet so nothing is captured until a mode is chosen."""
+    return {
+        "cyt-ingest": _systemctl("stop", "cyt-ingest"),
+        "kismet-cyt": _systemctl("stop", "kismet-cyt"),
+    }
+
+
+def start_collection(session: str | None = None) -> dict:
+    """Start Kismet then ingest (optionally retargeting session first)."""
+    out = {"session": session, "ingest_retarget": None, "kismet-cyt": None, "cyt-ingest": None}
+    if session:
+        out["ingest_retarget"] = set_ingest_session(session)
+    out["kismet-cyt"] = _systemctl("start", "kismet-cyt")
+    # set_ingest_session already restarts ingest when it rewrites the unit; always ensure started.
+    out["cyt-ingest"] = _systemctl("start", "cyt-ingest")
+    return out
+
+
+def boot_collection_policy() -> dict:
+    """Resume saved mode, or keep capture off until the user picks one."""
+    cfg = settings()
+    if cfg.get("mode") in MODE_OPTIONS:
+        session = cfg.get("ingest_session")
+        if not session:
+            session = {"HOME": "home", "MOBILE": "mobile", "TRAVEL": cfg.get("travel_session") or _new_travel_session_id()}[cfg["mode"]]
+            cfg["ingest_session"] = session
+            save_json(SETTINGS_PATH, cfg)
+        print(f"Resuming mode {cfg['mode']} (session={session})", flush=True)
+        started = start_collection(session)
+        return {"action": "resume", "mode": cfg["mode"], "session": session, "services": started}
+    print("No mode selected — capture left stopped until HOME/MOBILE/TRAVEL is chosen", flush=True)
+    stopped = stop_collection()
+    return {"action": "wait_for_mode", "mode": None, "services": stopped}
+
+
+def _new_travel_session_id() -> str:
+    return datetime.now(DISPLAY_TZ).strftime("travel-%Y%m%d-%H%M")
+
+
+def current_ingest_session_from_unit() -> str | None:
+    try:
+        text = INGEST_UNIT.read_text()
+    except OSError:
+        return None
+    match = re.search(r"--session\s+(\S+)", text)
+    return match.group(1) if match else None
+
+
+def set_ingest_session(session: str) -> dict:
+    """Rewrite cyt-ingest --session via sudoers-allowed cp, then restart."""
+    session = re.sub(r"[^A-Za-z0-9._-]", "", session)
+    info = {"session": session, "updated": False, "restarted": False, "error": None, "unit_session": None}
+    try:
+        current = current_ingest_session_from_unit()
+        if current == session:
+            info["updated"] = True
+            info["unit_session"] = current
+            return info
+        text = INGEST_UNIT.read_text()
+        new_text, count = re.subn(r"--session\s+\S+", f"--session {session}", text, count=1)
+        if count != 1:
+            info["error"] = "cyt-ingest.service missing --session"
+            return info
+        tmp = ROOT / ".cyt-ingest.service.tmp"
+        tmp.write_text(new_text)
+        proc = subprocess.run(
+            ["sudo", "-n", "/bin/cp", str(tmp), str(INGEST_UNIT)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0:
+            info["error"] = (proc.stderr or proc.stdout or "sudo cp failed").strip()
+            return info
+        info["updated"] = True
+        subprocess.run(["sudo", "-n", "/bin/systemctl", "daemon-reload"], capture_output=True, timeout=20)
+        restart = subprocess.run(
+            ["sudo", "-n", "/bin/systemctl", "restart", "cyt-ingest"],
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        if restart.returncode != 0:
+            # try /usr/bin/systemctl path from sudoers
+            restart = subprocess.run(
+                ["sudo", "-n", "/usr/bin/systemctl", "restart", "cyt-ingest"],
+                capture_output=True,
+                text=True,
+                timeout=40,
+            )
+        info["restarted"] = restart.returncode == 0
+        if restart.returncode != 0:
+            info["error"] = (restart.stderr or restart.stdout or "restart failed").strip()
+        info["unit_session"] = current_ingest_session_from_unit()
+    except Exception as exc:  # noqa: BLE001
+        info["error"] = str(exc)
+    return info
+
+
+def apply_mode(mode_id: str) -> dict:
+    mid = str(mode_id).upper()
+    if mid not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODE_OPTIONS)}")
+    preset = MODES[mid]
+    current = settings()
+    current["mode"] = mid
+    for key in ("window_seconds", "bucket_seconds", "min_buckets", "min_span_seconds", "ssid_recurrence", "sort"):
+        current[key] = preset[key]
+
+    if mid == "TRAVEL":
+        if not current.get("travel_session"):
+            current["travel_session"] = _new_travel_session_id()
+        current["ingest_session"] = current["travel_session"]
+    elif mid == "HOME":
+        current["ingest_session"] = "home"
+    else:
+        current["ingest_session"] = "mobile"
+
+    Rules(
+        window_seconds=current["window_seconds"],
+        bucket_seconds=current["bucket_seconds"],
+        min_buckets=current["min_buckets"],
+        min_span_seconds=current["min_span_seconds"],
+        ssid_recurrence=current["ssid_recurrence"],
+    )
+    save_json(SETTINGS_PATH, current)
+    collection = start_collection(current["ingest_session"])
+    current["ingest_retarget"] = collection.get("ingest_retarget")
+    current["collection"] = collection
+    current["mode_selected"] = True
+    return current
+
+
+def session_observation_count(session: str) -> int:
+    conn = sqlite3.connect(DB_PATH, timeout=5)
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM observations WHERE json_extract(body, '$.session') = ?",
+            (session,),
+        ).fetchone()
+        return int(row[0] if row else 0)
+    finally:
+        conn.close()
+
+
+def session_source_paths(session: str) -> list[str]:
+    conn = sqlite3.connect(DB_PATH, timeout=5)
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT path FROM sources WHERE session = ?",
+            (session,),
+        ).fetchall()
+        return [r[0] for r in rows if r[0]]
+    finally:
+        conn.close()
+
+
+def travel_clear_preview() -> dict:
+    cfg = settings()
+    travel = cfg.get("travel_session")
+    sessions = list_sessions(DB_PATH)
+    by_name = {s["session"]: s for s in sessions}
+    travel_count = session_observation_count(travel) if travel else 0
+    paths = session_source_paths(travel) if travel else []
+    # If travel session missing/empty but legacy shared data exists, full wipe is the only option.
+    isolated = bool(travel) and travel_count > 0 and travel not in SHARED_LEGACY_SESSIONS
+    shared_risk = (not travel) or travel in SHARED_LEGACY_SESSIONS or travel_count == 0
+    total = sum(int(s.get("observations") or 0) for s in sessions)
+    kismet_files = sorted({p for p in paths if p})
+    # Also list live log dir files when doing full wipe
+    all_logs = sorted(str(p) for p in KISMET_LOG_DIR.glob("*.kismet")) if KISMET_LOG_DIR.exists() else []
+    return {
+        "travel_session": travel,
+        "travel_observations": travel_count,
+        "travel_kismet_paths": kismet_files,
+        "isolated": isolated,
+        "shared_risk": shared_risk,
+        "confirm_phrase": CLEAR_TRAVEL_PHRASE,
+        "scopes": {
+            "session": {
+                "available": bool(travel) and travel_count > 0,
+                "description": (
+                    f"Delete CYT observations + source rows for session {travel}, "
+                    f"and remove {len(kismet_files)} related Kismet log file(s). "
+                    "Leaves home/mobile session data intact."
+                ),
+            },
+            "all": {
+                "available": True,
+                "description": (
+                    f"FULL WIPE: delete ALL observations in cyt.sqlite3 ({total} rows), "
+                    f"all source checkpoints, and all {len(all_logs)} Kismet .kismet logs "
+                    f"under {KISMET_LOG_DIR}. Known/ignore list is kept. Use only if travel "
+                    "data was not session-isolated."
+                ),
+            },
+        },
+        "sessions": sessions,
+        "warning": (
+            "This permanently deletes capture data. Type the confirm phrase exactly. "
+            "cyt-ingest is restarted afterward; kismet-cyt keeps running (new logs rotate)."
+        ),
+    }
+
+
+def clear_travel_data(*, scope: str, confirm: str) -> dict:
+    if str(confirm).strip() != CLEAR_TRAVEL_PHRASE:
+        raise ValueError(f'confirm must be exactly "{CLEAR_TRAVEL_PHRASE}"')
+    if scope not in {"session", "all"}:
+        raise ValueError("scope must be session or all")
+    preview = travel_clear_preview()
+    cfg = settings()
+    travel = cfg.get("travel_session")
+
+    # Stop ingest while deleting so WAL writers do not race.
+    subprocess.run(["sudo", "-n", "/bin/systemctl", "stop", "cyt-ingest"], capture_output=True, timeout=30)
+    subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "stop", "cyt-ingest"], capture_output=True, timeout=30)
+
+    deleted_obs = 0
+    deleted_sources = 0
+    deleted_files: list[str] = []
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        if scope == "session":
+            if not travel:
+                raise ValueError("no travel_session set; switch to TRAVEL first or use scope=all")
+            if preview["travel_observations"] <= 0:
+                raise ValueError(
+                    f"session {travel} has no observations; use scope=all if data is under another session"
+                )
+            cur = conn.execute(
+                "DELETE FROM observations WHERE json_extract(body, '$.session') = ?",
+                (travel,),
+            )
+            deleted_obs = cur.rowcount
+            paths = [r[0] for r in conn.execute("SELECT path FROM sources WHERE session = ?", (travel,))]
+            cur = conn.execute("DELETE FROM sources WHERE session = ?", (travel,))
+            deleted_sources = cur.rowcount
+        else:
+            cur = conn.execute("DELETE FROM observations")
+            deleted_obs = cur.rowcount
+            cur = conn.execute("DELETE FROM sources")
+            deleted_sources = cur.rowcount
+            paths = list(KISMET_LOG_DIR.glob("*.kismet")) if KISMET_LOG_DIR.exists() else []
+            paths = [str(p) for p in paths]
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    for path in paths:
+        p = Path(path)
+        for candidate in (p, Path(str(p) + "-journal"), Path(str(p) + "-wal"), Path(str(p) + "-shm")):
+            try:
+                if candidate.exists():
+                    candidate.unlink()
+                    deleted_files.append(str(candidate))
+            except OSError:
+                continue
+
+    # Reset travel session id so the next stay is fresh.
+    cfg = settings()
+    if scope == "session" or scope == "all":
+        cfg["travel_session"] = _new_travel_session_id() if cfg.get("mode") == "TRAVEL" else None
+        if cfg.get("mode") == "TRAVEL" and cfg.get("travel_session"):
+            cfg["ingest_session"] = cfg["travel_session"]
+        save_json(SETTINGS_PATH, cfg)
+
+    ingest = set_ingest_session(cfg.get("ingest_session") or "mobile")
+    # Ensure ingest is running even if set_ingest_session could not restart
+    subprocess.run(["sudo", "-n", "/bin/systemctl", "start", "cyt-ingest"], capture_output=True, timeout=30)
+    subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "start", "cyt-ingest"], capture_output=True, timeout=30)
+
+    # Trip stay location for /map is disposable with the travel clear path.
+    travel_loc = clear_travel_location()
+
+    return {
+        "scope": scope,
+        "deleted_observations": deleted_obs,
+        "deleted_sources": deleted_sources,
+        "deleted_files": deleted_files,
+        "new_travel_session": cfg.get("travel_session"),
+        "ingest": ingest,
+        "preview": travel_clear_preview(),
+        "map_travel_location": travel_loc,
+    }
+
+
+def ignore_all_seen(*, include_ssids: bool = True) -> dict:
+    """Baseline: add every MAC (and optional directed SSID) in the current window to ignore lists."""
+    cfg = settings()
+    rules = Rules(
+        window_seconds=cfg["window_seconds"],
+        bucket_seconds=cfg["bucket_seconds"],
+        min_buckets=cfg["min_buckets"],
+        min_span_seconds=cfg["min_span_seconds"],
+        ssid_recurrence=cfg["ssid_recurrence"],
+    )
+    with open_store() as store:
+        report = store.report(at=time.time(), rules=rules)
+        macs: set[tuple[str, str]] = set()
+        ssids: set[str] = set()
+        for row in report.get("results") or []:
+            is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
+            if is_ssid:
+                if include_ssids:
+                    name = (row.get("ssid") or row.get("address") or "").strip()
+                    if name:
+                        ssids.add(name)
+                for addr in row.get("contributor_addresses") or []:
+                    try:
+                        macs.add(("wifi", normalize_mac(addr)))
+                    except ValueError:
+                        continue
+            else:
+                proto = row.get("protocol") if row.get("protocol") in ("wifi", "ble") else "wifi"
+                try:
+                    macs.add((proto, normalize_mac(row.get("address"))))
+                except ValueError:
+                    continue
+
+        added_macs = []
+        for protocol, mac in sorted(macs):
+            store.known("add", protocol, mac, label=f"baseline:{cfg['mode'].lower()}")
+            added_macs.append({"protocol": protocol, "address": mac})
+
+    added_ssids = []
+    if include_ssids and ssids:
+        current = ignored_ssids()
+        for name in sorted(ssids):
+            if name not in current:
+                current.append(name)
+                added_ssids.append(name)
+        save_json(IGNORED_SSIDS_PATH, sorted(set(current)))
+
+    return {
+        "added_macs": len(added_macs),
+        "added_ssids": len(added_ssids),
+        "macs": added_macs,
+        "ssids": added_ssids,
+        "known": open_store_known_list(),
+        "ignored_ssids": ignored_ssids(),
+    }
+
+
+def open_store_known_list() -> list:
+    with open_store() as store:
+        return store.known("list")
+
+
+def ignored_ssids() -> list[str]:
+    raw = load_json(IGNORED_SSIDS_PATH, [])
+    if not isinstance(raw, list):
+        return []
+    return sorted({str(s) for s in raw if str(s).strip()})
+
+
+def service_status() -> dict:
+    out = {}
+    for name in SERVICES:
+        try:
+            proc = subprocess.run(
+                ["systemctl", "is-active", name],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            out[name] = proc.stdout.strip() or proc.stderr.strip() or "unknown"
+        except Exception as exc:  # noqa: BLE001
+            out[name] = f"error:{exc}"
+    return out
+
+
+def _unit_active(name: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["systemctl", "is-active", name],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return (proc.stdout or proc.stderr or "unknown").strip()
+    except Exception as exc:  # noqa: BLE001
+        return f"error:{exc}"
+
+
+def _gpsd_installed() -> bool:
+    if Path("/usr/sbin/gpsd").is_file() or Path("/usr/bin/gpsd").is_file():
+        return True
+    try:
+        proc = subprocess.run(
+            ["dpkg-query", "-W", "-f=${Status}", "gpsd"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        return "install ok installed" in (proc.stdout or "")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _serial_gps_candidates() -> list[str]:
+    found: list[str] = []
+    for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
+        found.extend(str(p) for p in sorted(Path("/dev").glob(Path(pattern).name)))
+    by_id = Path("/dev/serial/by-id")
+    if by_id.is_dir():
+        found.extend(str(p) for p in sorted(by_id.iterdir()) if p.is_symlink() or p.exists())
+    # Dedupe while preserving order
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in found:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _kismet_gps_config() -> dict:
+    """Parse active (uncommented) gps= lines from Kismet site + main conf."""
+    paths = [
+        Path("/etc/kismet/kismet_site.conf"),
+        Path("/etc/kismet/kismet.conf"),
+    ]
+    site_d = Path("/etc/kismet/kismet_site.d")
+    if site_d.is_dir():
+        paths.extend(sorted(site_d.glob("*")))
+    active: list[str] = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.lower().startswith("gps="):
+                active.append(f"{path.name}:{stripped}")
+    return {
+        "configured": bool(active),
+        "lines": active[:8],
+        "site_conf": str(Path("/etc/kismet/kismet_site.conf")),
+    }
+
+
+def gps_status() -> dict:
+    """Software GPS readiness — no driver installs; reflects what is present."""
+    devices = _serial_gps_candidates()
+    gpsd_installed = _gpsd_installed()
+    gpsd_state = _unit_active("gpsd")
+    gpsd_socket = _unit_active("gpsd.socket")
+    kismet = _kismet_gps_config()
+    cfg = settings()
+    mode = cfg.get("mode")
+
+    if devices and kismet["configured"]:
+        hardware_state = "no_fix"  # device path exists; live fix not polled yet
+        hardware_detail = "USB serial present; Kismet gps= configured — awaiting fix"
+    elif devices and gpsd_installed and gpsd_state == "active":
+        hardware_state = "no_fix"
+        hardware_detail = "USB serial present; gpsd active — awaiting fix"
+    elif devices:
+        hardware_state = "device_present"
+        hardware_detail = "USB serial present — cyt-ui will read NMEA directly (gpsd optional)"
+    elif kismet["configured"]:
+        hardware_state = "configured_no_device"
+        hardware_detail = "Kismet gps= set but no USB serial GPS device"
+    elif gpsd_installed:
+        hardware_state = "gpsd_idle"
+        hardware_detail = "gpsd installed; no USB GPS device plugged in"
+    else:
+        hardware_state = "unavailable"
+        hardware_detail = "No USB GPS dongle detected (plug in a NMEA USB receiver to arm MOBILE geo)"
+
+    # Always try: gpsd and/or direct USB serial NMEA (no-op if neither has a fix).
+    poll_and_record_hardware()
+    track = track_status()
+    if track.get("active"):
+        hardware_state = "fix"
+        hardware_detail = f"Hardware track active ({track.get('fixes', 0)} fixes)"
+
+    miles = float(cfg.get("mobile_geo_separation_miles", DEFAULT_GEO_MILES))
+    return {
+        "summary": (
+            "hardware"
+            if track.get("active")
+            else hardware_state if hardware_state in {"no_fix", "fix"} else (
+                "unavailable" if hardware_state in {"unavailable", "gpsd_idle", "configured_no_device"} else hardware_state
+            )
+        ),
+        "hardware": {
+            "state": "fix" if track.get("active") else hardware_state,
+            "detail": hardware_detail,
+            "devices": devices,
+            "gpsd_installed": gpsd_installed,
+            "gpsd": gpsd_state,
+            "gpsd_socket": gpsd_socket,
+            "kismet": kismet,
+        },
+        "browser": {
+            "supported_for_map": True,
+            "used_when": "MOBILE map defaults use navigator.geolocation in the browser",
+            "mode_prefers_browser": mode == "MOBILE",
+        },
+        "ingest": {
+            "positions": "not supplied by Kismet packet adapter; MOBILE joins hardware track at analysis time",
+            "note": "Browser GPS never arms multi-location alert boosting",
+        },
+        "alerts_use_gps": bool(mode == "MOBILE" and track.get("active")),
+        "alerts_note": (
+            "Time-bucket alerts always work. In MOBILE, when a hardware GPS track is active, "
+            "devices seen at ≥2 places separated by mobile_geo_separation_miles are boosted "
+            "(recurring_across_locations). Browser GPS alone does not arm that boost."
+        ),
+        "mode": mode,
+        "track": track,
+        "mobile_geo": {
+            "separation_miles": miles,
+            "separation_m": miles_to_meters(miles),
+            "armed_in_mobile": mode == "MOBILE",
+            "active": bool(track.get("active")) and mode == "MOBILE",
+            "browser_does_not_arm": True,
+        },
+    }
+
+
+def open_store() -> Store:
+    return Store(str(DB_PATH))
+
+
+def build_rules(query: dict, base: dict | None = None) -> Rules:
+    cfg = settings() if base is None else base
+    window = float(query.get("window", [cfg["window_seconds"]])[0])
+    bucket = float(query.get("bucket_seconds", [cfg["bucket_seconds"]])[0])
+    min_buckets = int(query.get("min_buckets", [cfg["min_buckets"]])[0])
+    min_span = float(query.get("min_span_seconds", [cfg["min_span_seconds"]])[0])
+    ssid_flag = cfg["ssid_recurrence"]
+    if "ssid_recurrence" in query:
+        raw = str(query["ssid_recurrence"][0]).strip().lower()
+        if raw not in {"0", "1", "true", "false", "yes", "no"}:
+            raise ValueError("ssid_recurrence must be 0/1 or true/false")
+        ssid_flag = raw in {"1", "true", "yes"}
+    if not 60 <= window <= 86400:
+        raise ValueError("window must be 60 to 86400 seconds")
+    return Rules(
+        window_seconds=window,
+        bucket_seconds=bucket,
+        min_buckets=min_buckets,
+        min_span_seconds=min_span,
+        ssid_recurrence=ssid_flag,
+    )
+
+
+def filter_results(results: list, ssid_block: set[str]) -> list:
+    if not ssid_block:
+        return results
+    kept = []
+    for row in results:
+        if row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid":
+            name = row.get("ssid") or row.get("address") or ""
+            if name in ssid_block:
+                continue
+        kept.append(row)
+    return kept
+
+
+def enrich_row(row: dict) -> dict:
+    """Add first/last seen aliases + offline OUI vendor fields."""
+    out = dict(row)
+    first = out.get("first_observed_at")
+    last = out.get("last_observed_at")
+    if first is None and last is not None:
+        first = last
+    if last is None and first is not None:
+        last = first
+    out["first_seen"] = first
+    out["last_seen"] = last
+    out["first_observed_at"] = first
+    out["last_observed_at"] = last
+
+    is_ssid = out.get("match_kind") == "directed_ssid" or out.get("protocol") == "wifi_ssid"
+    if is_ssid:
+        contrib = list(out.get("contributor_addresses") or [])
+        vendors = []
+        for mac in contrib:
+            info = enrich_mac_fields(mac)
+            vendors.append({"address": mac, **info})
+        out["contributor_vendors"] = vendors
+        # Row-level vendor: first known contributor, else None
+        known = next((v["vendor"] for v in vendors if v.get("vendor")), None)
+        out["vendor"] = known
+        out["vendor_known"] = any(v.get("vendor_known") for v in vendors)
+        out["locally_administered"] = False
+        out["all_probes"] = []
+        out["all_probe_names"] = []
+    else:
+        info = enrich_mac_fields(out.get("address"))
+        out.update(info)
+        out["contributor_vendors"] = []
+        out["all_probes"] = []
+        out["all_probe_names"] = []
+    return out
+
+
+def attach_probe_history(rows: list[dict]) -> None:
+    """Fill all_probes / all_probe_names on MAC rows (and contributor MACs on SSID rows)."""
+    macs: list[str] = []
+    for row in rows:
+        is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
+        if is_ssid:
+            macs.extend(row.get("contributor_addresses") or [])
+        elif row.get("address"):
+            macs.append(row["address"])
+    by_mac = probes_for_addresses(macs)
+    for row in rows:
+        is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
+        if is_ssid:
+            # Show union of contributor probe histories for context
+            names: list[str] = []
+            probes: list[dict] = []
+            seen = set()
+            for addr in row.get("contributor_addresses") or []:
+                for item in by_mac.get(addr.upper(), []):
+                    key = (addr.upper(), item["ssid"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    probes.append({"address": addr.upper(), **item})
+                    if item["ssid"] not in names:
+                        names.append(item["ssid"])
+            row["all_probes"] = probes
+            row["all_probe_names"] = names
+        else:
+            hist = by_mac.get((row.get("address") or "").upper(), [])
+            row["all_probes"] = hist
+            row["all_probe_names"] = [p["ssid"] for p in hist]
+
+
+def sort_rows(rows: list, sort: str, *, geo_boost: bool = False) -> list:
+    if sort not in SORT_OPTIONS:
+        sort = "last_seen"
+    if sort == "most_seen":
+        key = lambda r: (r.get("observations") or 0, r.get("last_seen") or 0)
+        ranked = sorted(rows, key=key, reverse=True)
+    elif sort == "first_seen":
+        # Earliest first-seen first (who appeared soonest in the window).
+        key = lambda r: r.get("first_seen") or 0
+        ranked = sorted(rows, key=key, reverse=False)
+    elif sort == "buckets":
+        key = lambda r: (r.get("time_buckets") or 0, r.get("observations") or 0, r.get("last_seen") or 0)
+        ranked = sorted(rows, key=key, reverse=True)
+    else:  # last_seen
+        key = lambda r: r.get("last_seen") or r.get("last_observed_at") or 0
+        ranked = sorted(rows, key=key, reverse=True)
+    if geo_boost:
+        # Stable re-sort: multi-location rows rise above time-only alerts.
+        ranked = sorted(ranked, key=lambda r: int(r.get("geo_boost") or 0), reverse=True)
+    return ranked
+
+
+def summarize_recent(results: list, limit: int = 40, sort: str = "last_seen") -> list:
+    """Compact device/SSID rows for the summary section."""
+    sorted_rows = sort_rows(results, sort)[:limit]
+    summary = []
+    for row in sorted_rows:
+        is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
+        summary.append(
+            {
+                "kind": "ssid" if is_ssid else "address",
+                "label": row.get("ssid") or row.get("address"),
+                "ssid": row.get("ssid") or (row.get("address") if is_ssid else None),
+                "protocol": row.get("protocol"),
+                "state": row.get("state"),
+                "observations": row.get("observations"),
+                "time_buckets": row.get("time_buckets"),
+                "span_seconds": row.get("span_seconds"),
+                "first_seen": row.get("first_seen"),
+                "last_seen": row.get("last_seen"),
+                "first_observed_at": row.get("first_observed_at"),
+                "last_observed_at": row.get("last_observed_at"),
+                "directed_ssids": row.get("directed_ssids") or [],
+                "all_probes": row.get("all_probes") or [],
+                "all_probe_names": row.get("all_probe_names") or [],
+                "contributor_addresses": row.get("contributor_addresses") or [],
+                "contributor_vendors": row.get("contributor_vendors") or [],
+                "address": row.get("address"),
+                "match_kind": row.get("match_kind"),
+                "vendor": row.get("vendor"),
+                "vendor_known": row.get("vendor_known"),
+                "locally_administered": row.get("locally_administered"),
+                "history": row.get("history"),
+            }
+        )
+    return summary
+
+
+def probe_rows(results: list, limit: int = 80, sort: str = "last_seen") -> list:
+    """Address rows with named probes + directed_ssid rows (any state)."""
+    rows = []
+    for row in results:
+        is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
+        has_probes = bool(row.get("directed_ssids"))
+        if not is_ssid and not has_probes:
+            continue
+        rows.append(row)
+    rows = sort_rows(rows, sort)
+    return rows[:limit]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "cyt-ui/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        if length > 65536:
+            raise ValueError("request body too large")
+        return json.loads(self.rfile.read(length))
+
+    def _send(self, status: int, body: bytes, content_type: str):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status: int, payload):
+        self._send(status, json.dumps(payload, allow_nan=False).encode(), "application/json")
+
+    def do_GET(self):
+        url = urlsplit(self.path)
+        try:
+            if url.path == "/":
+                body = (STATIC / "index.html").read_bytes()
+                return self._send(200, body, "text/html")
+            if url.path == "/probe-history":
+                body = (STATIC / "probe-history.html").read_bytes()
+                return self._send(200, body, "text/html")
+            if url.path in {"/map", "/ssid-map"}:
+                body = (STATIC / "map.html").read_bytes()
+                return self._send(200, body, "text/html")
+            if url.path in {"/help", "/operating"}:
+                body = (STATIC / "help.html").read_bytes()
+                return self._send(200, body, "text/html")
+            if url.path == "/settings":
+                body = (STATIC / "settings.html").read_bytes()
+                return self._send(200, body, "text/html")
+            if url.path == "/probe-history.js":
+                return self._send(200, (STATIC / "probe-history.js").read_bytes(), "text/javascript")
+            if url.path == "/map.js":
+                return self._send(200, (STATIC / "map.js").read_bytes(), "text/javascript")
+            if url.path == "/help.js":
+                return self._send(200, (STATIC / "help.js").read_bytes(), "text/javascript")
+            if url.path == "/settings.js":
+                return self._send(200, (STATIC / "settings.js").read_bytes(), "text/javascript")
+            if url.path == "/chrome.js":
+                return self._send(200, (STATIC / "chrome.js").read_bytes(), "text/javascript")
+            if url.path == "/nav-status.js":
+                return self._send(200, (STATIC / "nav-status.js").read_bytes(), "text/javascript")
+            if url.path == "/gps-status.js":
+                return self._send(200, (STATIC / "gps-status.js").read_bytes(), "text/javascript")
+            if url.path == "/app.js":
+                return self._send(200, (STATIC / "app.js").read_bytes(), "text/javascript")
+            if url.path == "/style.css":
+                return self._send(200, (STATIC / "style.css").read_bytes(), "text/css")
+            if url.path == "/api/health":
+                cfg = settings()
+                return self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "db": str(DB_PATH),
+                        "port": PORT,
+                        "mode": cfg.get("mode"),
+                        "mode_selected": bool(cfg.get("mode_selected")),
+                        "manuf_source": manuf_source(),
+                        "manuf_prefixes": len(load_manuf()),
+                        "services": service_status(),
+                        "gps": gps_status(),
+                    },
+                )
+            if url.path == "/api/gps":
+                return self._json(200, gps_status())
+            if url.path == "/api/settings":
+                return self._json(200, settings())
+            if url.path == "/api/modes":
+                cfg = settings()
+                return self._json(
+                    200,
+                    {
+                        "modes": [mode_public(m) for m in MODE_OPTIONS],
+                        "selected": mode_public(),
+                        "mode_selected": bool(cfg.get("mode_selected")),
+                        "needs_mode": not bool(cfg.get("mode_selected")),
+                        "data_help": DATA_HELP,
+                        "session_help": SESSION_HELP,
+                        "sessions": list_sessions(DB_PATH),
+                        "cross_trip": "history_flag",
+                    },
+                )
+            if url.path == "/api/services":
+                return self._json(200, service_status())
+            if url.path == "/api/known":
+                with open_store() as store:
+                    known = store.known("list")
+                for entry in known:
+                    entry.update(enrich_mac_fields(entry.get("address")))
+                return self._json(200, {"known": known, "ignored_ssids": ignored_ssids()})
+            if url.path == "/api/overview":
+                query = parse_qs(url.query)
+                cfg = settings()
+                rules = build_rules(query, cfg)
+                sort = (query.get("sort") or [cfg["sort"]])[0]
+                if sort not in SORT_OPTIONS:
+                    sort = "last_seen"
+                ssid_block = set(ignored_ssids())
+                now = time.time()
+                probe_sync = sync_from_cyt(DB_PATH)
+                selected = mode_public(cfg.get("mode"))
+                mode_selected = selected is not None
+                is_mobile = mode_selected and selected.get("id") == "MOBILE"
+                geo_miles = float(cfg.get("mobile_geo_separation_miles", DEFAULT_GEO_MILES))
+                geo_meta = None
+                # Poll gpsd when present so MOBILE can accumulate a hardware track.
+                if is_mobile:
+                    poll_and_record_hardware()
+                with open_store() as store:
+                    if is_mobile:
+                        report, geo_meta = report_mobile_geotagged(
+                            store, at=now, rules=rules, miles=geo_miles
+                        )
+                    else:
+                        report = store.report(at=now, rules=rules)
+                results = [enrich_row(r) for r in filter_results(report.get("results") or [], ssid_block)]
+                results = annotate_geo_alerts(results, geo_meta=geo_meta, mobile=bool(is_mobile))
+                attach_probe_history(results)
+                window_start = now - float(rules.window_seconds)
+                # Cross-day history is for HOME/MOBILE follow context — not TRAVEL nearby scan.
+                if mode_selected and selected.get("history", True):
+                    attach_history(results, DB_PATH, window_start=window_start, now=now)
+                else:
+                    for row in results:
+                        row["history"] = None
+                use_geo_boost = bool(is_mobile and geo_meta and geo_meta.get("geo_weighting_active"))
+                alerts = sort_rows(
+                    [r for r in results if r.get("state") != "observed"],
+                    sort,
+                    geo_boost=use_geo_boost,
+                )[:100]
+                observed = [r for r in results if r.get("state") == "observed"]
+                probes = probe_rows(results, 80, sort) if mode_selected else []
+                attach_probe_history(probes)
+                history_hits = sum(1 for r in results if r.get("history"))
+                sessions = list_sessions(DB_PATH)
+                return self._json(
+                    200,
+                    {
+                        "generated_at": now,
+                        "rules": report.get("rules"),
+                        "storage": report.get("storage"),
+                        "excluded": report.get("excluded"),
+                        "observed_identifiers": len(results),
+                        "alert_count": len(alerts),
+                        "probe_count": len(probes),
+                        "history_hits": history_hits,
+                        "sort": sort,
+                        "sort_options": list(SORT_OPTIONS),
+                        "alerts": alerts if mode_selected else [],
+                        "probes": probes if mode_selected else [],
+                        "recent": summarize_recent(results, 50, sort) if mode_selected else [],
+                        "observed_sample": summarize_recent(observed, 30, sort) if mode_selected else [],
+                        "services": service_status(),
+                        "gps": gps_status(),
+                        "mobile_geo": geo_meta,
+                        "settings": {**cfg, "sort": sort},
+                        "mode": selected,
+                        "mode_selected": mode_selected,
+                        "needs_mode": not mode_selected,
+                        "modes": [mode_public(m) for m in MODE_OPTIONS],
+                        "data_help": DATA_HELP,
+                        "session_help": SESSION_HELP,
+                        "sessions": sessions,
+                        "cross_trip": (
+                            "history_flag"
+                            if mode_selected and selected.get("history")
+                            else ("disabled_in_travel" if mode_selected else "waiting_for_mode")
+                        ),
+                        "clear_preview": travel_clear_preview() if mode_selected and selected.get("show_clear_trip") else None,
+                        "ignored_ssids": sorted(ssid_block),
+                        "manuf_source": manuf_source(),
+                        "probe_sync": probe_sync,
+                        "interpretation": report.get("interpretation"),
+                    },
+                )
+            if url.path == "/api/probe-history":
+                sync = sync_from_cyt(DB_PATH)
+                with open_store() as store:
+                    known = store.known("list")
+                devices = list_probe_devices(known=known)
+                for device in devices:
+                    device.update(enrich_mac_fields(device.get("address")))
+                return self._json(
+                    200,
+                    {
+                        "generated_at": time.time(),
+                        "sync": sync,
+                        "device_count": len(devices),
+                        "devices": devices,
+                        "includes_ignored": True,
+                        "note": (
+                            "Every MAC that has ever probed a nonempty SSID in cyt.sqlite3, "
+                            "with all SSIDs and first/last seen. Known/ignored MACs are included and flagged."
+                        ),
+                    },
+                )
+            if url.path == "/api/wigle/status":
+                return self._json(200, wigle_credential_status())
+            if url.path == "/api/wigle/test":
+                return self._json(200, wigle_test_credentials())
+            if url.path == "/api/hardware":
+                hw = hardware_status()
+                hw["gps"] = gps_status()
+                hw["services"] = service_status()
+                return self._json(200, hw)
+            if url.path == "/api/settings/bundle":
+                cfg = settings()
+                with open_store() as store:
+                    storage = store.status()
+                    known = store.known("list")
+                return self._json(
+                    200,
+                    {
+                        "settings": cfg,
+                        "modes": [mode_public(m) for m in MODE_OPTIONS],
+                        "mode": mode_public(),
+                        "home": get_home(),
+                        "travel": get_travel(),
+                        "location_defaults": location_defaults(
+                            mode=cfg.get("mode"), travel_session=cfg.get("travel_session")
+                        ),
+                        "hardware": hardware_status(),
+                        "gps": gps_status(),
+                        "wigle": wigle_credential_status(),
+                        "services": service_status(),
+                        "known": known,
+                        "ignored_ssids": ignored_ssids(),
+                        "manuf_source": manuf_source(),
+                        "manuf_prefixes": len(load_manuf()),
+                        "storage": storage,
+                        "display_timezone": "America/New_York",
+                        "clear_preview": travel_clear_preview() if cfg.get("mode") == "TRAVEL" else None,
+                        "paths": {
+                            "settings": str(SETTINGS_PATH),
+                            "wigle_env": str(Path(os.environ.get("WIGLE_ENV_FILE", str(ROOT / "wigle.env")))),
+                            "map_locations": str(Path(os.environ.get("CYT_MAP_LOCATIONS", str(ROOT / "map_locations.json")))),
+                            "gps_track": str(Path(os.environ.get("CYT_GPS_TRACK", str(ROOT / "gps_track.jsonl")))),
+                            "db": str(DB_PATH),
+                        },
+                    },
+                )
+            if url.path == "/api/wigle/progress":
+                return self._json(200, wigle_search_progress())
+            if url.path == "/api/map/defaults":
+                cfg = settings()
+                return self._json(
+                    200,
+                    location_defaults(mode=cfg.get("mode"), travel_session=cfg.get("travel_session")),
+                )
+            if url.path == "/api/map/home":
+                home = get_home()
+                return self._json(200, {"home": home})
+            if url.path == "/api/map/travel":
+                return self._json(200, {"travel": get_travel()})
+            if url.path == "/api/wigle/search":
+                query = parse_qs(url.query)
+                ssid = (query.get("ssid") or [""])[0]
+                date_from = (query.get("from") or query.get("date_from") or [None])[0]
+                date_to = (query.get("to") or query.get("date_to") or [None])[0]
+                force_raw = str((query.get("force") or ["0"])[0]).strip().lower()
+                force = force_raw in {"1", "true", "yes"}
+
+                def _opt_float(key: str):
+                    raw = (query.get(key) or [None])[0]
+                    if raw is None or str(raw).strip() == "":
+                        return None
+                    return float(raw)
+
+                lat = _opt_float("lat")
+                lon = _opt_float("lon")
+                radius = _opt_float("radius_miles") or _opt_float("radius")
+                try:
+                    result = wigle_search_ssid(
+                        ssid,
+                        date_from=date_from or None,
+                        date_to=date_to or None,
+                        force=force,
+                        lat=lat,
+                        lon=lon,
+                        radius_miles=radius,
+                        latrange1=_opt_float("latrange1"),
+                        latrange2=_opt_float("latrange2"),
+                        longrange1=_opt_float("longrange1"),
+                        longrange2=_opt_float("longrange2"),
+                    )
+                except TimeoutError as exc:
+                    return self._json(
+                        504,
+                        {
+                            "ok": False,
+                            "error": str(exc),
+                            "error_kind": "timeout",
+                            "message": f"Search timed out: {exc}",
+                        },
+                    )
+                except (PermissionError, RuntimeError, OSError, ValueError) as exc:
+                    text = str(exc)
+                    kind = "error"
+                    low = text.lower()
+                    if "timed out" in low or "timeout" in low:
+                        kind = "timeout"
+                    elif "rate limit" in low or "429" in low:
+                        kind = "rate_limit"
+                    elif "401" in low or "auth" in low:
+                        kind = "auth"
+                    return self._json(
+                        400,
+                        {
+                            "ok": False,
+                            "error": text,
+                            "error_kind": kind,
+                            "message": text,
+                        },
+                    )
+                # missing_credentials stays HTTP 200 so the map UI can render the setup message
+                return self._json(200, result)
+            if url.path == "/api/travel/clear-preview":
+                return self._json(200, travel_clear_preview())
+            self._json(404, {"error": "not found"})
+        except (ValueError, sqlite3.Error, OSError, json.JSONDecodeError, PermissionError, RuntimeError) as exc:
+            self._json(400, {"error": str(exc), "error_kind": "error", "ok": False, "message": str(exc)})
+
+    def do_POST(self):
+        url = urlsplit(self.path)
+        try:
+            payload = self._read_json()
+            if url.path == "/api/settings":
+                # Mode switch applies full preset (takes precedence).
+                if "mode" in payload and payload.get("mode") is not None:
+                    current = apply_mode(payload["mode"])
+                    return self._json(200, {**current, "mode_info": mode_public(current["mode"])})
+
+                current = settings()
+                for key in ("window_seconds", "bucket_seconds", "min_span_seconds"):
+                    if key in payload:
+                        current[key] = float(payload[key])
+                if "min_buckets" in payload:
+                    current["min_buckets"] = int(payload["min_buckets"])
+                if "ssid_recurrence" in payload:
+                    current["ssid_recurrence"] = bool(payload["ssid_recurrence"])
+                if "mobile_geo_separation_miles" in payload:
+                    current["mobile_geo_separation_miles"] = clamp_geo_miles(
+                        payload["mobile_geo_separation_miles"]
+                    )
+                if "sort" in payload:
+                    sort = str(payload["sort"])
+                    if sort not in SORT_OPTIONS:
+                        raise ValueError(f"sort must be one of {', '.join(SORT_OPTIONS)}")
+                    current["sort"] = sort
+                # Validate via Rules construction
+                Rules(
+                    window_seconds=current["window_seconds"],
+                    bucket_seconds=current["bucket_seconds"],
+                    min_buckets=current["min_buckets"],
+                    min_span_seconds=current["min_span_seconds"],
+                    ssid_recurrence=current["ssid_recurrence"],
+                )
+                if not 60 <= current["window_seconds"] <= 86400:
+                    raise ValueError("window_seconds must be 60 to 86400")
+                save_json(SETTINGS_PATH, current)
+                return self._json(200, current)
+
+            if url.path == "/api/wigle/credentials":
+                name = str(payload.get("api_name") or "").strip()
+                token = payload.get("api_token")
+                # Empty string means "keep existing token"; None also keep.
+                token_arg = None if token is None or str(token).strip() == "" else str(token)
+                result = wigle_save_credentials(api_name=name, api_token=token_arg)
+                return self._json(200, result)
+
+            if url.path == "/api/mode":
+                current = apply_mode(payload.get("mode"))
+                return self._json(200, {**current, "mode_info": mode_public(current["mode"])})
+
+            if url.path == "/api/baseline":
+                include_ssids = bool(payload.get("include_ssids", True))
+                result = ignore_all_seen(include_ssids=include_ssids)
+                return self._json(200, result)
+
+            if url.path == "/api/travel/clear":
+                result = clear_travel_data(
+                    scope=str(payload.get("scope") or "session"),
+                    confirm=str(payload.get("confirm") or ""),
+                )
+                return self._json(200, result)
+
+            if url.path == "/api/map/home":
+                address = str(payload.get("address") or "").strip()
+                if not address:
+                    raise ValueError("address is required")
+                home = set_home(address)
+                cfg = settings()
+                return self._json(
+                    200,
+                    {
+                        "home": home,
+                        "defaults": location_defaults(
+                            mode=cfg.get("mode"), travel_session=cfg.get("travel_session")
+                        ),
+                    },
+                )
+
+            if url.path == "/api/map/travel":
+                cfg = settings()
+                if payload.get("clear"):
+                    cleared = clear_travel_location()
+                    return self._json(
+                        200,
+                        {
+                            **cleared,
+                            "defaults": location_defaults(
+                                mode=cfg.get("mode"), travel_session=cfg.get("travel_session")
+                            ),
+                        },
+                    )
+                address = str(payload.get("address") or "").strip()
+                if not address:
+                    raise ValueError("address is required")
+                travel = set_travel(address, session=cfg.get("travel_session"))
+                return self._json(
+                    200,
+                    {
+                        "travel": travel,
+                        "defaults": location_defaults(
+                            mode=cfg.get("mode"), travel_session=cfg.get("travel_session")
+                        ),
+                    },
+                )
+
+            if url.path == "/api/known":
+                action = payload.get("action")
+                if action not in {"add", "remove", "list"}:
+                    raise ValueError("action must be add, remove, or list")
+                if action == "list":
+                    with open_store() as store:
+                        return self._json(200, {"known": store.known("list"), "ignored_ssids": ignored_ssids()})
+                protocol = payload.get("protocol") or "wifi"
+                mac = normalize_mac(payload.get("address"))
+                label = str(payload.get("label") or "")
+                with open_store() as store:
+                    known = store.known(action, protocol, mac, label)
+                return self._json(200, {"known": known, "ignored_ssids": ignored_ssids()})
+
+            if url.path == "/api/ignored-ssids":
+                action = payload.get("action")
+                ssid = str(payload.get("ssid") or "").strip()
+                current = ignored_ssids()
+                if action == "add":
+                    if not ssid:
+                        raise ValueError("ssid is required")
+                    if ssid not in current:
+                        current.append(ssid)
+                    save_json(IGNORED_SSIDS_PATH, sorted(current))
+                elif action == "remove":
+                    if not ssid:
+                        raise ValueError("ssid is required")
+                    current = [s for s in current if s != ssid]
+                    save_json(IGNORED_SSIDS_PATH, current)
+                elif action == "list":
+                    pass
+                else:
+                    raise ValueError("action must be add, remove, or list")
+                return self._json(200, {"ignored_ssids": ignored_ssids()})
+
+            self._json(404, {"error": "not found"})
+        except (ValueError, sqlite3.Error, OSError, json.JSONDecodeError, TypeError, KeyError) as exc:
+            self._json(400, {"error": str(exc)})
+
+
+def main():
+    SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not SETTINGS_PATH.exists():
+        save_json(SETTINGS_PATH, DEFAULT_SETTINGS)
+    if not IGNORED_SSIDS_PATH.exists():
+        save_json(IGNORED_SSIDS_PATH, [])
+
+    boot = boot_collection_policy()
+    print(f"boot_collection_policy: {boot.get('action')} mode={boot.get('mode')}", flush=True)
+
+    stopped = False
+
+    def stop(*_):
+        nonlocal stopped
+        stopped = True
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.timeout = 0.5
+    print(f"CYT UI: http://{HOST}:{PORT}/ (db={DB_PATH})", flush=True)
+    try:
+        while not stopped:
+            server.handle_request()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

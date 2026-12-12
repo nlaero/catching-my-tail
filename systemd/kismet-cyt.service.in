@@ -1,0 +1,19 @@
+[Unit]
+Description=Kismet (USB monitor radio only — dual-radio recommended)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=__CYT_USER__
+Group=__CYT_GROUP__
+SupplementaryGroups=kismet
+WorkingDirectory=__CYT_HOME__
+Environment=HOME=__USER_HOME__
+# Site config (source=, log_prefix=) lives in /etc/kismet/kismet_site.conf
+ExecStart=/usr/bin/kismet --no-ncurses
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
