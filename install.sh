@@ -86,7 +86,7 @@ need_cmd() {
   }
 }
 
-echo "=== CYT portable install ==="
+echo "=== Catching My Tail install ==="
 echo "  prefix:         $PREFIX"
 echo "  user/group:     $CYT_USER / $CYT_GROUP"
 echo "  observer:       $CYT_OBSERVER"

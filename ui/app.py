@@ -60,7 +60,7 @@ from wigle import (
 from hardware import capture_adapter_status, hardware_status
 
 ROOT = Path(__file__).resolve().parent
-# Portable defaults: prefer env; otherwise CYT_HOME (parent of ui/) or ../ next to this tree.
+# Install defaults: prefer env; otherwise CYT_HOME (parent of ui/) or ../ next to this tree.
 CYT_HOME = Path(os.environ.get("CYT_HOME", str(ROOT.parent)))
 DB_PATH = Path(os.environ.get("CYT_DB", str(CYT_HOME / "cyt.sqlite3")))
 KISMET_LOG_DIR = Path(os.environ.get("KISMET_LOG_DIR", str(CYT_HOME / "kismet_logs")))

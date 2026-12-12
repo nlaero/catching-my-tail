@@ -1,4 +1,4 @@
-"""Radios / USB hardware detection for CYT Settings (portable, read-only)."""
+"""Radios / USB hardware detection for CYT Settings (read-only)."""
 from __future__ import annotations
 
 import os

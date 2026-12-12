@@ -1,8 +1,8 @@
-# CYT LAN stack (portable)
+# Catching My Tail
 
-**Version:** 0.2.2-portable-20261211
+**Version:** 0.2.2
 
-Portable packaging of **Chasing Your Tail** core (`cyt` / `cyt_core`) plus the LAN UI on port **3424**.
+Installable packaging of **Chasing Your Tail** / **Catching My Tail** (`cyt` / `cyt_core`) plus the LAN UI on port **3424**.
 
 This tree is stripped of personal / runtime data: no observation DBs, probe history, GPS tracks, WiGLE secrets, map pins, ignore lists, Kismet logs, or host home paths baked as required defaults.
 
@@ -52,8 +52,8 @@ Run **LAN/wifi client** and **monitor capture** on separate radios.
 ## Quick install
 
 ```bash
-tar xzf cyt-lan-stack-portable-YYYYMMDD.tar.gz
-cd cyt-lan-stack-portable
+tar xzf catching-my-tail-0.2.2.tar.gz
+cd catching-my-tail
 chmod +x install.sh
 ./install.sh --prefix "$HOME/cyt" --observer my-pi --kismet-source wlan1 --enable-boot-ui
 ```
@@ -143,4 +143,4 @@ See `EXCLUDE.txt`. In short: `cyt.sqlite3*`, `probe_history.sqlite3`, `gps_track
 
 ## Version
 
-Package stamp: see `VERSION` (`0.2.2-portable-20261211`). Core package version is also in `cyt-core/pyproject.toml`.
+Package stamp: see `VERSION` (`0.2.2`). Core package version is also in `cyt-core/pyproject.toml`.
