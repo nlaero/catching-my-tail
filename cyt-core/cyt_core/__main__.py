@@ -76,7 +76,12 @@ def parser_for_cli():
     capture.add_argument("--follow", action="store_true")
     capture.add_argument("--poll-seconds", type=float, default=2)
     capture.add_argument("--batch-size", type=int, default=1000)
-    capture.add_argument("--retention-seconds", type=float, default=604800, help="follow mode: seven days by default, plus the row cap")
+    capture.add_argument(
+        "--retention-seconds",
+        type=float,
+        default=0,
+        help="follow mode: drop observations older than this many seconds; 0 disables time retention (manual Clear/prune only)",
+    )
     load = sub.add_parser("import-jsonl", help="atomically import validated observation JSONL")
     load.add_argument("input", type=Path)
     report = sub.add_parser("report", help="analyze stored observations in an event-time window")
@@ -98,7 +103,12 @@ def parser_for_cli():
                        help="include opt-in directed probe SSID recurrence in dashboard reports")
     for command in (capture, load, report, status, known, prune, export, serve):
         command.add_argument("--db", required=True, type=Path, help="CYT-owned SQLite file (never the Kismet file)")
-        command.add_argument("--max-events", type=int, default=100000, help="retained observation cap on writes")
+        command.add_argument(
+            "--max-events",
+            type=int,
+            default=0,
+            help="row cap on writes; 0 disables automatic row-cap trim (manual Clear/prune only)",
+        )
     return parser
 
 
@@ -109,8 +119,8 @@ def collect(args, store):
         raise ValueError("session and observer must be nonempty")
     if number(args.poll_seconds, "poll_seconds") < .1:
         raise ValueError("poll_seconds must be at least 0.1")
-    if number(args.retention_seconds, "retention_seconds") <= 0:
-        raise ValueError("retention_seconds must be positive")
+    if number(args.retention_seconds, "retention_seconds") < 0:
+        raise ValueError("retention_seconds must be >= 0 (0 disables time retention)")
     stopped = False
 
     def stop(*_):
@@ -132,9 +142,15 @@ def collect(args, store):
                 if Path(path) == args.db.resolve():
                     raise ValueError("the CYT store cannot also be a Kismet input")
                 try:
+                    # Time retention only when follow + retention_seconds > 0.
+                    retention_before = (
+                        time.time() - args.retention_seconds
+                        if args.follow and args.retention_seconds > 0
+                        else None
+                    )
                     result = ingest(path, store, session=args.session, observer=args.observer,
                                     batch_size=args.batch_size,
-                                    retention_before=time.time() - args.retention_seconds if args.follow else None)
+                                    retention_before=retention_before)
                     output(result)
                     backlog |= result["more"]
                 except (OSError, ValueError, sqlite3.Error) as error:

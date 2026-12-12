@@ -18,6 +18,7 @@ cyt-lan-stack-portable/examples/map_locations.json.example
 cyt-lan-stack-portable/examples/settings.json.example
 cyt-lan-stack-portable/examples/wigle.env.example
 cyt-lan-stack-portable/EXCLUDE.txt
+cyt-lan-stack-portable/.gitignore
 cyt-lan-stack-portable/install.sh
 cyt-lan-stack-portable/kismet/kismet_site.conf.in
 cyt-lan-stack-portable/MANIFEST.txt
@@ -39,6 +40,8 @@ cyt-lan-stack-portable/ui/static/chrome.js
 cyt-lan-stack-portable/ui/static/gps-status.js
 cyt-lan-stack-portable/ui/static/help.html
 cyt-lan-stack-portable/ui/static/help.js
+cyt-lan-stack-portable/ui/static/ignore.html
+cyt-lan-stack-portable/ui/static/ignore.js
 cyt-lan-stack-portable/ui/static/index.html
 cyt-lan-stack-portable/ui/static/map.html
 cyt-lan-stack-portable/ui/static/map.js

@@ -99,9 +99,9 @@ MODES = {
         "show_clear_trip": False,
         "history": True,
         "blurb": (
-            "At home: 4 h window with higher thresholds so only new lingerers alert after you baseline. "
+            "At home: 4 h alert window with higher thresholds so only new lingerers alert after you baseline. "
             "Use Ignore all currently seen once your usual devices settle, then watch for newcomers. "
-            "Cross-day history flags devices/SSIDs seen on prior trips."
+            "History flags devices/SSIDs seen before this window / on prior trips."
         ),
     },
     "TRAVEL": {
@@ -115,11 +115,12 @@ MODES = {
         "sort": "most_seen",
         "show_baseline": True,
         "show_clear_trip": True,
-        "history": False,
+        "history": True,
         "blurb": (
             "Hotel / Airbnb nearby scan: find what is around you (persistent transmitters, "
             "possible cameras), not multi-day follow detection. 45 min window, 2 min buckets, "
-            "sorted by most seen. Baseline the room, then Clear trip data when you leave."
+            "sorted by most seen. Non-ignored devices still alert and get history flags like other modes. "
+            "Baseline the room, then Clear trip data when you leave."
         ),
     },
 }
@@ -137,6 +138,9 @@ DEFAULT_SETTINGS = {
     "sort": "last_seen",
     # MOBILE: prefer devices seen at ≥2 places this many miles apart (hardware GPS only).
     "mobile_geo_separation_miles": DEFAULT_GEO_MILES,
+    # Recent activity list display only — does NOT change alert determination.
+    "recent_hours": 4,
+    "recent_minutes": 0,
 }
 
 DATA_HELP = (
@@ -144,9 +148,12 @@ DATA_HELP = (
     "If a mode is already saved in settings.json, cyt-ui resumes that mode on start "
     "(starts kismet-cyt + cyt-ingest with the matching session). "
     f"Observations live in {DB_PATH} and persist across days and reboots "
-    "(until prune / max_events / Clear trip data). Live recurrence alerts stay window-scoped and "
-    "are decided by time buckets + span — not by GPS location (Kismet ingest does not attach positions). "
-    "HOME/MOBILE also flag identifiers seen before the window (“also seen N days ago / prior session”). "
+    "(until you Clear trip data or clear from Settings — no automatic retention wipe). "
+    "Live recurrence alerts stay mode-window-scoped and are decided by time buckets + span — "
+    "not by GPS location (Kismet ingest does not attach positions). "
+    "In every mode, non-ignored identifiers can alert; rows also flag prior sightings "
+    "(“also seen N days ago / prior session”). "
+    "Recent activity Hours/Minutes in Settings only change that list’s display lookback. "
     "Modes retarget cyt-ingest --session (home / mobile / travel-…). "
     "TRAVEL is a disposable stay: use Clear trip data to wipe that travel session’s CYT rows and "
     "related Kismet logs without erasing home/mobile history when sessions are isolated. "
@@ -173,6 +180,28 @@ def save_json(path: Path, data) -> None:
     tmp.replace(path)
 
 
+def clamp_recent_hm(hours, minutes) -> tuple[int, int]:
+    """Display-only Recent lookback; independent of alert window_seconds."""
+    h = int(hours)
+    m = int(minutes)
+    if h < 0 or m < 0:
+        raise ValueError("recent hours/minutes must be >= 0")
+    if m > 59:
+        raise ValueError("recent minutes must be 0–59")
+    total = h * 3600 + m * 60
+    if total < 60:
+        raise ValueError("Recent display lookback must be at least 1 minute")
+    if total > 7 * 86400:
+        raise ValueError("Recent display lookback must be at most 7 days")
+    return h, m
+
+
+def recent_display_seconds(cfg: dict | None = None) -> float:
+    cfg = cfg or settings()
+    h, m = clamp_recent_hm(cfg.get("recent_hours", 4), cfg.get("recent_minutes", 0))
+    return float(h * 3600 + m * 60)
+
+
 def settings() -> dict:
     data = {**DEFAULT_SETTINGS, **load_json(SETTINGS_PATH, {})}
     data["window_seconds"] = float(data["window_seconds"])
@@ -186,6 +215,13 @@ def settings() -> dict:
         )
     except ValueError:
         data["mobile_geo_separation_miles"] = DEFAULT_GEO_MILES
+    try:
+        h, m = clamp_recent_hm(data.get("recent_hours", 4), data.get("recent_minutes", 0))
+    except ValueError:
+        h, m = 4, 0
+    data["recent_hours"] = h
+    data["recent_minutes"] = m
+    data["recent_window_seconds"] = float(h * 3600 + m * 60)
     sort = str(data.get("sort") or "last_seen")
     data["sort"] = sort if sort in SORT_OPTIONS else "last_seen"
     raw_mode = data.get("mode")
@@ -541,42 +577,38 @@ def clear_travel_data(*, scope: str, confirm: str) -> dict:
     }
 
 
-def ignore_all_seen(*, include_ssids: bool = True) -> dict:
-    """Baseline: add every MAC (and optional directed SSID) in the current window to ignore lists."""
-    cfg = settings()
-    rules = Rules(
-        window_seconds=cfg["window_seconds"],
-        bucket_seconds=cfg["bucket_seconds"],
-        min_buckets=cfg["min_buckets"],
-        min_span_seconds=cfg["min_span_seconds"],
-        ssid_recurrence=cfg["ssid_recurrence"],
-    )
-    with open_store() as store:
-        report = store.report(at=time.time(), rules=rules)
-        macs: set[tuple[str, str]] = set()
-        ssids: set[str] = set()
-        for row in report.get("results") or []:
-            is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
-            if is_ssid:
-                if include_ssids:
-                    name = (row.get("ssid") or row.get("address") or "").strip()
-                    if name:
-                        ssids.add(name)
-                for addr in row.get("contributor_addresses") or []:
-                    try:
-                        macs.add(("wifi", normalize_mac(addr)))
-                    except ValueError:
-                        continue
-            else:
-                proto = row.get("protocol") if row.get("protocol") in ("wifi", "ble") else "wifi"
+def _ignore_from_report_rows(
+    rows: list,
+    *,
+    include_ssids: bool,
+    label: str,
+) -> dict:
+    """Add MACs / directed SSIDs from report rows to ignore lists."""
+    macs: set[tuple[str, str]] = set()
+    ssids: set[str] = set()
+    for row in rows:
+        is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
+        if is_ssid:
+            if include_ssids:
+                name = (row.get("ssid") or row.get("address") or "").strip()
+                if name:
+                    ssids.add(name)
+            for addr in row.get("contributor_addresses") or []:
                 try:
-                    macs.add((proto, normalize_mac(row.get("address"))))
+                    macs.add(("wifi", normalize_mac(addr)))
                 except ValueError:
                     continue
+        else:
+            proto = row.get("protocol") if row.get("protocol") in ("wifi", "ble") else "wifi"
+            try:
+                macs.add((proto, normalize_mac(row.get("address"))))
+            except ValueError:
+                continue
 
-        added_macs = []
+    added_macs = []
+    with open_store() as store:
         for protocol, mac in sorted(macs):
-            store.known("add", protocol, mac, label=f"baseline:{cfg['mode'].lower()}")
+            store.known("add", protocol, mac, label=label)
             added_macs.append({"protocol": protocol, "address": mac})
 
     added_ssids = []
@@ -596,6 +628,44 @@ def ignore_all_seen(*, include_ssids: bool = True) -> dict:
         "known": open_store_known_list(),
         "ignored_ssids": ignored_ssids(),
     }
+
+
+def _current_window_report() -> dict:
+    cfg = settings()
+    rules = Rules(
+        window_seconds=cfg["window_seconds"],
+        bucket_seconds=cfg["bucket_seconds"],
+        min_buckets=cfg["min_buckets"],
+        min_span_seconds=cfg["min_span_seconds"],
+        ssid_recurrence=cfg["ssid_recurrence"],
+    )
+    with open_store() as store:
+        return store.report(at=time.time(), rules=rules)
+
+
+def ignore_all_seen(*, include_ssids: bool = True) -> dict:
+    """Baseline: add every MAC (and optional directed SSID) in the current window to ignore lists."""
+    cfg = settings()
+    mode = (cfg.get("mode") or "none").lower()
+    report = _current_window_report()
+    return _ignore_from_report_rows(
+        report.get("results") or [],
+        include_ssids=include_ssids,
+        label=f"baseline:{mode}",
+    )
+
+
+def ignore_current_alerts(*, include_ssids: bool = True) -> dict:
+    """Ignore only identifiers currently in Alerts (state ≠ observed) in the mode window."""
+    cfg = settings()
+    mode = (cfg.get("mode") or "none").lower()
+    report = _current_window_report()
+    rows = [r for r in (report.get("results") or []) if r.get("state") != "observed"]
+    return _ignore_from_report_rows(
+        rows,
+        include_ssids=include_ssids,
+        label=f"alerts:{mode}",
+    )
 
 
 def open_store_known_list() -> list:
@@ -1010,6 +1080,9 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/settings":
                 body = (STATIC / "settings.html").read_bytes()
                 return self._send(200, body, "text/html")
+            if url.path == "/ignore":
+                body = (STATIC / "ignore.html").read_bytes()
+                return self._send(200, body, "text/html")
             if url.path == "/probe-history.js":
                 return self._send(200, (STATIC / "probe-history.js").read_bytes(), "text/javascript")
             if url.path == "/map.js":
@@ -1018,6 +1091,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, (STATIC / "help.js").read_bytes(), "text/javascript")
             if url.path == "/settings.js":
                 return self._send(200, (STATIC / "settings.js").read_bytes(), "text/javascript")
+            if url.path == "/ignore.js":
+                return self._send(200, (STATIC / "ignore.js").read_bytes(), "text/javascript")
             if url.path == "/chrome.js":
                 return self._send(200, (STATIC / "chrome.js").read_bytes(), "text/javascript")
             if url.path == "/nav-status.js":
@@ -1100,8 +1175,8 @@ class Handler(BaseHTTPRequestHandler):
                 results = annotate_geo_alerts(results, geo_meta=geo_meta, mobile=bool(is_mobile))
                 attach_probe_history(results)
                 window_start = now - float(rules.window_seconds)
-                # Cross-day history is for HOME/MOBILE follow context — not TRAVEL nearby scan.
-                if mode_selected and selected.get("history", True):
+                # History flags in every mode; ignore/known lists remain the exclude path.
+                if mode_selected:
                     attach_history(results, DB_PATH, window_start=window_start, now=now)
                 else:
                     for row in results:
@@ -1116,6 +1191,29 @@ class Handler(BaseHTTPRequestHandler):
                 probes = probe_rows(results, 80, sort) if mode_selected else []
                 attach_probe_history(probes)
                 history_hits = sum(1 for r in results if r.get("history"))
+
+                # Recent list is display-only lookback — does not change alert determination.
+                recent_secs = float(cfg.get("recent_window_seconds") or recent_display_seconds(cfg))
+                if mode_selected and abs(recent_secs - float(rules.window_seconds)) >= 0.5:
+                    recent_rules = Rules(
+                        window_seconds=recent_secs,
+                        bucket_seconds=float(cfg["bucket_seconds"]),
+                        min_buckets=int(cfg["min_buckets"]),
+                        min_span_seconds=float(cfg["min_span_seconds"]),
+                        ssid_recurrence=bool(cfg["ssid_recurrence"]),
+                    )
+                    with open_store() as store:
+                        recent_report = store.report(at=now, rules=recent_rules)
+                    recent_rows = [
+                        enrich_row(r) for r in filter_results(recent_report.get("results") or [], ssid_block)
+                    ]
+                    attach_probe_history(recent_rows)
+                    attach_history(
+                        recent_rows, DB_PATH, window_start=now - recent_secs, now=now
+                    )
+                else:
+                    recent_rows = results
+
                 sessions = list_sessions(DB_PATH)
                 return self._json(
                     200,
@@ -1132,7 +1230,10 @@ class Handler(BaseHTTPRequestHandler):
                         "sort_options": list(SORT_OPTIONS),
                         "alerts": alerts if mode_selected else [],
                         "probes": probes if mode_selected else [],
-                        "recent": summarize_recent(results, 50, sort) if mode_selected else [],
+                        "recent": summarize_recent(recent_rows, 50, sort) if mode_selected else [],
+                        "recent_window_seconds": recent_secs,
+                        "recent_hours": cfg.get("recent_hours"),
+                        "recent_minutes": cfg.get("recent_minutes"),
                         "observed_sample": summarize_recent(observed, 30, sort) if mode_selected else [],
                         "services": service_status(),
                         "gps": gps_status(),
@@ -1145,11 +1246,7 @@ class Handler(BaseHTTPRequestHandler):
                         "data_help": DATA_HELP,
                         "session_help": SESSION_HELP,
                         "sessions": sessions,
-                        "cross_trip": (
-                            "history_flag"
-                            if mode_selected and selected.get("history")
-                            else ("disabled_in_travel" if mode_selected else "waiting_for_mode")
-                        ),
+                        "cross_trip": "history_flag" if mode_selected else "waiting_for_mode",
                         "clear_preview": travel_clear_preview() if mode_selected and selected.get("show_clear_trip") else None,
                         "ignored_ssids": sorted(ssid_block),
                         "manuf_source": manuf_source(),
@@ -1326,6 +1423,14 @@ class Handler(BaseHTTPRequestHandler):
                     current["mobile_geo_separation_miles"] = clamp_geo_miles(
                         payload["mobile_geo_separation_miles"]
                     )
+                if "recent_hours" in payload or "recent_minutes" in payload:
+                    h, m = clamp_recent_hm(
+                        payload.get("recent_hours", current.get("recent_hours", 4)),
+                        payload.get("recent_minutes", current.get("recent_minutes", 0)),
+                    )
+                    current["recent_hours"] = h
+                    current["recent_minutes"] = m
+                    current["recent_window_seconds"] = float(h * 3600 + m * 60)
                 if "sort" in payload:
                     sort = str(payload["sort"])
                     if sort not in SORT_OPTIONS:
@@ -1341,8 +1446,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if not 60 <= current["window_seconds"] <= 86400:
                     raise ValueError("window_seconds must be 60 to 86400")
-                save_json(SETTINGS_PATH, current)
-                return self._json(200, current)
+                # Drop derived field from disk (recomputed on load).
+                to_save = {k: v for k, v in current.items() if k != "recent_window_seconds"}
+                save_json(SETTINGS_PATH, to_save)
+                return self._json(200, settings())
 
             if url.path == "/api/wigle/credentials":
                 name = str(payload.get("api_name") or "").strip()
@@ -1359,6 +1466,11 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/baseline":
                 include_ssids = bool(payload.get("include_ssids", True))
                 result = ignore_all_seen(include_ssids=include_ssids)
+                return self._json(200, result)
+
+            if url.path == "/api/ignore-alerts":
+                include_ssids = bool(payload.get("include_ssids", True))
+                result = ignore_current_alerts(include_ssids=include_ssids)
                 return self._json(200, result)
 
             if url.path == "/api/travel/clear":
@@ -1445,6 +1557,25 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     raise ValueError("action must be add, remove, or list")
                 return self._json(200, {"ignored_ssids": ignored_ssids()})
+
+            if url.path == "/api/ignore/clear":
+                removed_macs = 0
+                with open_store() as store:
+                    for entry in list(store.known("list")):
+                        store.known("remove", entry.get("protocol") or "wifi", entry.get("address"))
+                        removed_macs += 1
+                removed_ssids = len(ignored_ssids())
+                save_json(IGNORED_SSIDS_PATH, [])
+                return self._json(
+                    200,
+                    {
+                        "ok": True,
+                        "removed_macs": removed_macs,
+                        "removed_ssids": removed_ssids,
+                        "known": [],
+                        "ignored_ssids": [],
+                    },
+                )
 
             self._json(404, {"error": "not found"})
         except (ValueError, sqlite3.Error, OSError, json.JSONDecodeError, TypeError, KeyError) as exc:

@@ -10,7 +10,8 @@ Group=__CYT_GROUP__
 WorkingDirectory=__CYT_HOME__/cyt-core
 Environment=CYT_HOME=__CYT_HOME__
 # Mode switching (HOME/MOBILE/TRAVEL) rewrites --session via the LAN UI + sudoers helper.
-ExecStart=__CYT_HOME__/venv/bin/cyt ingest "__KISMET_LOG_DIR__/*.kismet" --db __CYT_HOME__/cyt.sqlite3 --session home --observer __CYT_OBSERVER__ --follow
+# --retention-seconds 0 --max-events 0: no automatic wipe; Clear trip / Settings clear only.
+ExecStart=__CYT_HOME__/venv/bin/cyt ingest "__KISMET_LOG_DIR__/*.kismet" --db __CYT_HOME__/cyt.sqlite3 --session home --observer __CYT_OBSERVER__ --follow --retention-seconds 0 --max-events 0
 Restart=always
 RestartSec=10
 

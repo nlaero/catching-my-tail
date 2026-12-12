@@ -536,6 +536,17 @@ async function refresh({syncSort = false} = {}) {
     for (const row of data.probes || []) probes.append(renderProbe(row));
     $("probes-empty").hidden = (data.probes || []).length > 0;
 
+    const recentHint = $("recent-hint");
+    if (recentHint) {
+      const rh = data.recent_hours != null ? data.recent_hours : (data.settings && data.settings.recent_hours);
+      const rm = data.recent_minutes != null ? data.recent_minutes : (data.settings && data.settings.recent_minutes);
+      const parts = [];
+      if (rh != null) parts.push(`${rh}h`);
+      if (rm != null && Number(rm) > 0) parts.push(`${rm}m`);
+      const look = parts.length ? parts.join(" ") : "default";
+      recentHint.innerHTML =
+        `Display lookback <strong>${esc(look)}</strong> only (edit in <a href="/settings#sec-modes">Settings</a>) — does not change alerts. Same sort. Manage ignores on <a href="/ignore">Ignore list</a>.`;
+    }
     const recent = $("recent");
     recent.replaceChildren();
     for (const row of data.recent || []) recent.append(renderRecent(row));
@@ -647,6 +658,36 @@ if (baselineBtn) {
       });
       if (status) {
         status.textContent = `Ignored ${result.added_macs} MAC(s) and ${result.added_ssids} SSID(s).`;
+      }
+      await refresh();
+    } catch (err) {
+      if (status) status.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+const ignoreAlertsBtn = $("ignore-alerts-btn");
+if (ignoreAlertsBtn) {
+  ignoreAlertsBtn.addEventListener("click", async () => {
+    const btn = $("ignore-alerts-btn");
+    const status = $("baseline-status");
+    if (!confirm("Ignore only devices currently in Alerts (not the full Recent window)?")) {
+      return;
+    }
+    btn.disabled = true;
+    if (status) {
+      status.hidden = false;
+      status.textContent = "Ignoring alerts…";
+    }
+    try {
+      const result = await api("/api/ignore-alerts", {
+        method: "POST",
+        body: JSON.stringify({include_ssids: true}),
+      });
+      if (status) {
+        status.textContent = `Ignored ${result.added_macs} alert MAC(s) and ${result.added_ssids} SSID(s).`;
       }
       await refresh();
     } catch (err) {

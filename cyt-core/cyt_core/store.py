@@ -26,8 +26,9 @@ def readonly(path):
 
 class Store:
     def __init__(self, path, *, max_events=100000):
-        if type(max_events) is not int or not 1 <= max_events <= 1000000:
-            raise ValueError("max_events must be between 1 and 1000000")
+        # max_events=0 disables the automatic row-cap trim (manual prune / Clear only).
+        if type(max_events) is not int or not 0 <= max_events <= 1000000:
+            raise ValueError("max_events must be between 0 and 1000000 (0 = unlimited)")
         self.max_events = max_events
         self.db = sqlite3.connect(path, timeout=5)
         self.db.row_factory = sqlite3.Row
@@ -84,15 +85,21 @@ class Store:
         return 1
 
     def trim(self, before=None):
-        """Call inside the same transaction as inserts/checkpoint advancement."""
+        """Call inside the same transaction as inserts/checkpoint advancement.
+
+        Time-based deletes run only when ``before`` is set (explicit prune or
+        ingest retention). Row-cap deletes run only when ``max_events`` > 0.
+        With ``before=None`` and ``max_events=0``, this is a no-op.
+        """
         removed = 0
         if before is not None:
             number(before, "retention cutoff")
             removed += self.db.execute("DELETE FROM observations WHERE observed_at < ?", (before,)).rowcount
-        excess = self.db.execute("SELECT MAX(COUNT(*) - ?, 0) FROM observations", (self.max_events,)).fetchone()[0]
-        if excess:
-            removed += self.db.execute("""DELETE FROM observations WHERE identity IN
-                (SELECT identity FROM observations ORDER BY observed_at, identity LIMIT ?)""", (excess,)).rowcount
+        if self.max_events > 0:
+            excess = self.db.execute("SELECT MAX(COUNT(*) - ?, 0) FROM observations", (self.max_events,)).fetchone()[0]
+            if excess:
+                removed += self.db.execute("""DELETE FROM observations WHERE identity IN
+                    (SELECT identity FROM observations ORDER BY observed_at, identity LIMIT ?)""", (excess,)).rowcount
         return removed
 
     def report(self, *, at, rules, ignored=()):

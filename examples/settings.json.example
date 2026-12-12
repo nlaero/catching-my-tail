@@ -1,7 +1,12 @@
 {
   "mode": null,
-  "window_minutes": 60,
-  "max_events": 100000,
-  "prune_days": 30,
-  "mobile_geo_separation_miles": 10
+  "window_seconds": 1500,
+  "bucket_seconds": 300,
+  "min_buckets": 3,
+  "min_span_seconds": 600,
+  "ssid_recurrence": true,
+  "sort": "last_seen",
+  "mobile_geo_separation_miles": 10,
+  "recent_hours": 4,
+  "recent_minutes": 0
 }

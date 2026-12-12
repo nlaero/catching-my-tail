@@ -12,6 +12,7 @@ Operator-local config
   ignored_ssids.json
   wigle.env
   .cyt-ingest.service.tmp
+  cyt-ui.service (live unit; use systemd/*.service.in)
 
 Caches & build artifacts
   wigle_cache/
@@ -26,5 +27,3 @@ Host-specific systemd / sudoers (use templates instead)
   Live /etc/systemd/system/cyt-*.service
   Live /etc/sudoers.d/cyt-ui
   Live /etc/kismet/kismet_site.conf
-
-Upstream research trees, notes, credentials, and home paths are excluded.

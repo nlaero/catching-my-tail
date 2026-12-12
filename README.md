@@ -130,6 +130,15 @@ See `EXCLUDE.txt`. In short: `cyt.sqlite3*`, `probe_history.sqlite3`, `gps_track
 - WiGLE ToS / EULA apply when enabled.
 - SSID / WiGLE hits are **not** proof of identity or residence.
 
+
+## Behavior notes (0.2.1)
+
+- Alerts + history flags work in **all** modes; ignore/known remain the exclude.
+- Ingest defaults: `--retention-seconds 0 --max-events 0` (no automatic wipe).
+- Settings: Recent Hours/Minutes are **display-only** (do not change alert windows).
+- Dedicated **Ignore list** page at `/ignore` (per-row Remove + Remove all).
+- Menu: Ignore all currently seen + Ignore devices in Alerts.
+
 ## Version
 
-See `VERSION`. Core package version is also in `cyt-core/pyproject.toml`.
+Package stamp: see `VERSION` (`0.2.1-portable-20261211`). Core package version is also in `cyt-core/pyproject.toml`.

@@ -90,44 +90,6 @@ function paintServices(services) {
   box.innerHTML = `<strong>Capture services</strong><div class="services" style="margin:0.4rem 0 0">${pills || "—"}</div>`;
 }
 
-function paintKnown(known, ignoredSsids) {
-  const box = $("known-list");
-  if (!box) return;
-  box.replaceChildren();
-  if (!(known || []).length && !(ignoredSsids || []).length) {
-    box.innerHTML = `<p class="empty">Nothing ignored yet.</p>`;
-    return;
-  }
-  for (const entry of known || []) {
-    const item = document.createElement("div");
-    item.className = "ignore-item";
-    item.innerHTML = `<code>${esc(entry.protocol)}</code> <code>${esc(entry.address)}</code> ${esc(entry.label || "")}`;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = "Remove";
-    btn.addEventListener("click", async () => {
-      await api("/api/known", {method: "POST", body: JSON.stringify({action: "remove", protocol: entry.protocol, address: entry.address})});
-      await load();
-    });
-    item.append(btn);
-    box.append(item);
-  }
-  for (const ssid of ignoredSsids || []) {
-    const item = document.createElement("div");
-    item.className = "ignore-item";
-    item.innerHTML = `SSID <strong>${esc(ssid)}</strong>`;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.textContent = "Remove";
-    btn.addEventListener("click", async () => {
-      await api("/api/ignored-ssids", {method: "POST", body: JSON.stringify({action: "remove", ssid})});
-      await load();
-    });
-    item.append(btn);
-    box.append(item);
-  }
-}
-
 function paintClear(preview, modeId) {
   const warning = $("clear-warning");
   const scope = $("clear-scope-info");
@@ -166,7 +128,7 @@ async function load() {
   $("oui-note").textContent = `OUI/vendor: ${data.manuf_source || "unavailable"} (${data.manuf_prefixes || 0} prefixes)`;
   const storage = data.storage || {};
   $("retention-note").textContent =
-    `Store: ${storage.observations || 0} observations · max_events_on_write ${storage.max_events_on_write || "—"} · state ${storage.state || "—"}`;
+    `Store: ${storage.observations || 0} observations · auto-retention off (Clear trip / Settings clear only) · max_events_on_write ${storage.max_events_on_write ?? "—"} · state ${storage.state || "—"}`;
 
   $("home-current").textContent = locLine("Home", data.home);
   if (data.home && data.home.address) $("home-address").value = data.home.address;
@@ -182,6 +144,12 @@ async function load() {
   form.ssid_recurrence.checked = !!cfg.ssid_recurrence;
   form.sort.value = cfg.sort || "last_seen";
 
+  const recentForm = $("recent-form");
+  if (recentForm) {
+    recentForm.recent_hours.value = cfg.recent_hours != null ? cfg.recent_hours : 4;
+    recentForm.recent_minutes.value = cfg.recent_minutes != null ? cfg.recent_minutes : 0;
+  }
+
   const ref = $("mode-preset-ref");
   ref.replaceChildren();
   for (const m of data.modes || []) {
@@ -195,7 +163,6 @@ async function load() {
   paintWifi((data.hardware && data.hardware.wifi) || {});
   paintGps(data.gps || {});
   paintServices(data.services || {});
-  paintKnown(data.known, data.ignored_ssids);
   paintClear(data.clear_preview, mode && mode.id);
 
   const wigle = data.wigle || {};
@@ -281,6 +248,24 @@ $("thresholds-form").addEventListener("submit", async (event) => {
   }
 });
 
+$("recent-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  try {
+    await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({
+        recent_hours: Number(form.recent_hours.value),
+        recent_minutes: Number(form.recent_minutes.value),
+      }),
+    });
+    toast("Recent display lookback saved (alerts unchanged).");
+    await load();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 $("wigle-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
@@ -310,74 +295,6 @@ $("wigle-test").addEventListener("click", async () => {
 });
 
 $("hw-refresh").addEventListener("click", () => load().catch((err) => toast(err.message, true)));
-
-$("known-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const form = event.target;
-  try {
-    await api("/api/known", {
-      method: "POST",
-      body: JSON.stringify({
-        action: "add",
-        protocol: form.protocol.value,
-        address: form.address.value,
-        label: form.label.value,
-      }),
-    });
-    form.reset();
-    await load();
-  } catch (err) {
-    toast(err.message, true);
-  }
-});
-
-$("ssid-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const form = event.target;
-  try {
-    await api("/api/ignored-ssids", {
-      method: "POST",
-      body: JSON.stringify({action: "add", ssid: form.ssid.value}),
-    });
-    form.reset();
-    await load();
-  } catch (err) {
-    toast(err.message, true);
-  }
-});
-
-$("ignore-export").addEventListener("click", async () => {
-  try {
-    const data = await api("/api/settings/bundle");
-    const blob = new Blob([JSON.stringify({
-      exported_at: new Date().toISOString(),
-      known: data.known,
-      ignored_ssids: data.ignored_ssids,
-    }, null, 2)], {type: "application/json"});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "cyt-ignore-export.json";
-    a.click();
-    URL.revokeObjectURL(url);
-  } catch (err) {
-    toast(err.message, true);
-  }
-});
-
-$("baseline-btn").addEventListener("click", async () => {
-  if (!confirm("Ignore all MACs and directed SSIDs currently in the analysis window?")) return;
-  const status = $("baseline-status");
-  status.hidden = false;
-  status.textContent = "Baselining…";
-  try {
-    const result = await api("/api/baseline", {method: "POST", body: JSON.stringify({include_ssids: true})});
-    status.textContent = `Ignored ${result.added_macs} MAC(s) and ${result.added_ssids} SSID(s).`;
-    await load();
-  } catch (err) {
-    status.textContent = err.message;
-  }
-});
 
 async function runClear(scope) {
   const phrase = $("clear-phrase").textContent.trim();

@@ -483,12 +483,47 @@ section .hint {
   border-radius: var(--radius);
   padding: 0.75rem;
 }
-.ignore-item {
+.ignore-list-head {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.45rem;
   align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin: 0 0 0.35rem;
+}
+.ignore-list-head h3 {
+  margin: 0;
+}
+a.btn {
+  display: inline-block;
+  text-decoration: none;
+}
+
+/* Ignore rows: label column | Remove column (always right-aligned). */
+.ignore-item,
+#known-list .ignore-item,
+#known-list .list-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 0.75rem;
   margin: 0.35rem 0;
+  width: 100%;
+}
+.ignore-item-main,
+#known-list .list-item > span {
+  grid-column: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ignore-item > button,
+#known-list .ignore-item > button,
+#known-list .list-item > button {
+  grid-column: 2;
+  justify-self: end;
+  align-self: center;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .mode-blurb {
   color: var(--ink);
@@ -505,8 +540,10 @@ section .hint {
 }
 .baseline-box .primary {
   width: 100%;
-  padding: 0.65rem 0.85rem;
   font-weight: 600;
+}
+.baseline-box .primary + .primary {
+  margin-top: 0.45rem;
 }
 .clear-box {
   border: 1px solid #6a3a34;
@@ -578,13 +615,6 @@ section .hint {
 .filter-bar input,
 .filter-bar select {
   width: 100%;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: #0d130e;
-  color: var(--ink);
-  padding: 0.45rem 0.55rem;
-  font: inherit;
-  font-size: 0.9rem;
 }
 .status-text-active { color: var(--accent); }
 .status-text-inactive { color: #f0a090; }
@@ -699,19 +729,33 @@ section .hint {
   margin-top: 0.65rem;
 }
 
-button, .btn {
+/* Shared control metrics: buttons match text/number/select input height. */
+:root {
+  --control-pad-y: 0.45rem;
+  --control-pad-x: 0.55rem;
+  --control-font-size: 0.85rem;
+  --control-line-height: 1.25;
+  --control-radius: 8px;
+}
+
+button, .btn,
+a.btn {
   appearance: none;
   border: 1px solid var(--line);
   background: #1c281e;
   color: var(--ink);
-  border-radius: 8px;
-  padding: 0.4rem 0.7rem;
+  border-radius: var(--control-radius);
+  padding: var(--control-pad-y) var(--control-pad-x);
   font: inherit;
-  font-size: 0.82rem;
+  font-size: var(--control-font-size);
+  line-height: var(--control-line-height);
+  box-sizing: border-box;
+  min-height: 0;
+  height: auto;
   cursor: pointer;
 }
-button:hover, .btn:hover { border-color: var(--accent); }
-button.primary {
+button:hover, .btn:hover, a.btn:hover { border-color: var(--accent); }
+button.primary, a.btn.primary, a.primary.btn {
   background: #244028;
   border-color: #3d6a42;
   color: #dff5df;
@@ -725,11 +769,21 @@ form.inline {
   display: grid;
   gap: 0.55rem;
   grid-template-columns: 1fr;
+  align-items: end;
 }
 @media (min-width: 560px) {
   form.inline.mac { grid-template-columns: 1fr 1.4fr 1fr auto; }
   form.inline.settings { grid-template-columns: repeat(2, 1fr) auto; }
   form.inline.ssid { grid-template-columns: 1fr auto; }
+}
+/* Submit sits on the input row (not stretched by label captions). */
+form.inline > button,
+form.inline.settings > button,
+#recent-form > button,
+.filter-actions > button,
+.map-form button,
+.loc-form button {
+  align-self: end;
 }
 label {
   display: flex;
@@ -738,15 +792,18 @@ label {
   font-size: 0.78rem;
   color: var(--muted);
 }
-input[type="text"], input[type="number"], input[type="date"], select {
+input[type="text"], input[type="number"], input[type="date"], input[type="password"],
+input[type="search"], input[type="datetime-local"], select {
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--control-radius);
   background: #0d130e;
   color: var(--ink);
-  padding: 0.45rem 0.55rem;
+  padding: var(--control-pad-y) var(--control-pad-x);
   font: inherit;
   font-family: var(--mono);
-  font-size: 0.85rem;
+  font-size: var(--control-font-size);
+  line-height: var(--control-line-height);
+  box-sizing: border-box;
 }
 
 a.ssid-link {
@@ -807,13 +864,9 @@ a.ssid-link.ident-link:hover { color: var(--accent); }
 }
 .map-form button {
   align-self: end;
-  padding: 0.55rem 0.9rem;
   background: #244028;
-  border: 1px solid #3d6a42;
+  border-color: #3d6a42;
   color: #dff5df;
-  border-radius: 8px;
-  font: inherit;
-  cursor: pointer;
 }
 .map-status { min-height: 1.2em; }
 .map-mode-loc {
@@ -838,13 +891,9 @@ a.ssid-link.ident-link:hover { color: var(--accent); }
   align-items: end;
 }
 .loc-form button {
-  padding: 0.5rem 0.85rem;
-  border-radius: 8px;
-  border: 1px solid #3d6a42;
+  border-color: #3d6a42;
   background: #244028;
   color: #dff5df;
-  font: inherit;
-  cursor: pointer;
 }
 .map-loading {
   display: flex;
@@ -929,14 +978,25 @@ a.ssid-link.ident-link:hover { color: var(--accent); }
 .check input { width: 1rem; height: 1rem; }
 
 .list-item {
-  display: flex;
-  justify-content: space-between;
-  gap: 0.75rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
+  column-gap: 0.75rem;
   padding: 0.55rem 0;
   border-bottom: 1px solid var(--line);
   font-family: var(--mono);
   font-size: 0.85rem;
+  width: 100%;
+}
+.list-item > span {
+  grid-column: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.list-item > button {
+  grid-column: 2;
+  justify-self: end;
+  white-space: nowrap;
 }
 .list-item:last-child { border-bottom: 0; }
 .list-item small { color: var(--muted); font-family: var(--font); }

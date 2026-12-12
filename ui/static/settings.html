@@ -35,6 +35,7 @@
       <li><a href="/">Live UI</a></li>
       <li><a href="/map">SSID Location Map</a></li>
       <li><a href="/probe-history">Probe History Log</a></li>
+      <li><a href="/ignore">Ignore list</a></li>
       <li><a href="/settings" aria-current="page">Settings</a></li>
       <li><a href="/help">Operating Instructions</a></li>
     </ul>
@@ -99,7 +100,7 @@
 
     <section class="settings-section" id="sec-modes">
       <h3>Modes / analysis thresholds</h3>
-      <p class="hint">Active mode: <strong id="active-mode">—</strong>. Switching mode in the hamburger applies that mode’s presets; you can fine-tune here afterward.</p>
+      <p class="hint">Active mode: <strong id="active-mode">—</strong>. Switching mode in the hamburger applies that mode’s presets; you can fine-tune here afterward. Alert determination uses Window / Bucket / Min buckets / Min span below — not the Recent display boxes.</p>
       <form id="thresholds-form" class="stack-form inline settings">
         <label>Window (seconds)
           <input name="window_seconds" type="number" min="60" max="86400" step="60">
@@ -128,6 +129,18 @@
         <button type="submit" class="primary">Save thresholds</button>
       </form>
       <div class="mode-preset-ref" id="mode-preset-ref"></div>
+
+      <h4>Recent activity display</h4>
+      <p class="hint">How far back the home-page <strong>Recent activity</strong> list looks. Display only — does not change alerts (those use the mode window above). Persist across reboots.</p>
+      <form id="recent-form" class="stack-form inline settings">
+        <label>Hours
+          <input name="recent_hours" id="recent-hours" type="number" min="0" max="168" step="1">
+        </label>
+        <label>Minutes
+          <input name="recent_minutes" id="recent-minutes" type="number" min="0" max="59" step="1">
+        </label>
+        <button type="submit" class="primary">Save Recent display</button>
+      </form>
     </section>
 
     <section class="settings-section" id="sec-wigle">
@@ -156,34 +169,9 @@
       <p class="hint" id="oui-note"></p>
       <p class="hint" id="retention-note"></p>
 
-      <h4>Ignore / known</h4>
-      <form class="inline mac" id="known-form">
-        <label>Protocol
-          <select name="protocol">
-            <option value="wifi">wifi</option>
-            <option value="ble">ble</option>
-          </select>
-        </label>
-        <label>MAC
-          <input name="address" type="text" placeholder="AA:BB:CC:DD:EE:FF" required autocomplete="off" spellcheck="false">
-        </label>
-        <label>Label
-          <input name="label" type="text" placeholder="optional" autocomplete="off">
-        </label>
-        <button class="primary" type="submit">Ignore MAC</button>
-      </form>
-      <form class="inline ssid" id="ssid-form" style="margin-top:0.75rem">
-        <label>SSID
-          <input name="ssid" type="text" placeholder="HomeNetwork" required autocomplete="off">
-        </label>
-        <button class="primary" type="submit">Ignore SSID</button>
-      </form>
-      <div class="actions" style="margin-top:0.65rem">
-        <button type="button" class="primary" id="ignore-export">Export ignore lists (JSON)</button>
-        <button type="button" class="primary" id="baseline-btn">Ignore all currently seen</button>
-      </div>
-      <p class="hint" id="baseline-status" hidden></p>
-      <div id="known-list" style="margin-top:1rem"></div>
+      <h4>Ignore list</h4>
+      <p class="hint">MACs and SSIDs excluded from alerts live on their own page (per-row Remove + Remove all).</p>
+      <p><a class="primary btn" href="/ignore">Open ignore list →</a></p>
 
       <h4>Clear travel data</h4>
       <div class="clear-box" id="clear-box">

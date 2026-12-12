@@ -31,6 +31,7 @@
       <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
       <div class="baseline-box" id="baseline-box" hidden>
         <button type="button" class="primary" id="baseline-btn">Ignore all currently seen</button>
+        <button type="button" class="primary" id="ignore-alerts-btn">Ignore devices in Alerts</button>
         <p class="hint" id="baseline-status" hidden></p>
       </div>
     </section>
@@ -38,6 +39,7 @@
     <ul class="site-nav-list">
       <li><a href="/map">SSID Location Map</a></li>
       <li><a href="/probe-history">Probe History Log</a></li>
+      <li><a href="/ignore">Ignore list</a></li>
       <li><a href="/settings">Settings</a></li>
       <li><a href="/help">Operating Instructions</a></li>
     </ul>
@@ -84,7 +86,7 @@
 
     <section>
       <h2>Recent activity</h2>
-      <p class="hint">Identifiers in the window (same sort). MAC rows list probe SSIDs when present. Manage ignore lists in <a href="/settings#sec-other">Settings</a>.</p>
+      <p class="hint" id="recent-hint">Display lookback only (edit Hours/Minutes in <a href="/settings#sec-modes">Settings</a>) — does not change alerts. Same sort. Manage ignore lists in <a href="/settings#sec-other">Settings</a>.</p>
       <div id="recent"></div>
     </section>
 
