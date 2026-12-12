@@ -1,6 +1,6 @@
 "use strict";
 
-/** Compact mode switcher + connection status for non-live pages (menu). */
+/** Compact mode switcher + connection status for non–Live Capture pages (menu). */
 (function () {
   const $ = (id) => document.getElementById(id);
 
@@ -85,6 +85,13 @@
         span.textContent = `${name}: ${state}`;
         services.append(span);
       }
+    }
+
+    if (window.cytWifiStatus && health.wifi) {
+      window.cytWifiStatus.applyServer(health.wifi);
+    }
+    if (window.cytGpsStatus && health.gps) {
+      window.cytGpsStatus.applyServer(health.gps);
     }
 
     if (meta) {

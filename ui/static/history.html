@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1410">
+  <title>History · Catching Your Tail</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header" id="site-header">
+    <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu">
+      <span class="nav-toggle-bars" aria-hidden="true"></span>
+    </button>
+    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail</a></h1>
+  </header>
+
+  <div class="nav-backdrop is-closed" id="nav-backdrop" aria-hidden="true"></div>
+
+  <nav class="site-nav is-closed" id="site-nav" aria-label="Site" aria-hidden="true">
+    <div class="site-nav-head">
+      <p class="site-nav-title">Menu</p>
+      <button type="button" class="nav-close" id="nav-close" aria-label="Close menu">×</button>
+    </div>
+
+    <section class="nav-block nav-block-links">
+      <ul class="site-nav-list">
+        <li><a href="/">Live Capture</a></li>
+        <li><a href="/map">SSID Location Map</a></li>
+        <li><a href="/probe-history">Probe History Log</a></li>
+        <li><a href="/regular">Devices Regularly Seen</a></li>
+        <li><a href="/ignore">Ignore list</a></li>
+        <li><a href="/settings">Settings</a></li>
+        <li><a href="/help">Operating Instructions</a></li>
+      </ul>
+    </section>
+
+    <section class="nav-block nav-block-connection">
+      <h2 class="nav-heading">Connection status</h2>
+      <div class="services" id="services" aria-label="Service status"></div>
+      <div class="wifi-status" id="wifi-status" aria-label="Capture adapter status"></div>
+      <div class="gps-status" id="gps-status" aria-label="GPS status"></div>
+      <div class="meta" id="meta"></div>
+    </section>
+
+    <section class="nav-block nav-block-mode">
+      <h2 class="nav-heading">Mode</h2>
+      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
+    </section>
+  </nav>
+
+  <div class="wrap page-history">
+    <p class="hint tiny history-back">
+      <a href="/" id="back-live">← Live Capture</a>
+      · <a href="/regular">Devices Regularly Seen</a>
+    </p>
+    <h1 class="page-title" id="detail-title">History</h1>
+    <p class="hint" id="detail-typically"></p>
+    <p class="hint tiny" id="detail-meta"></p>
+
+    <div id="error" class="error" hidden></div>
+    <p class="empty" id="missing" hidden>Choose a MAC or SSID History link from Live Capture. This page shows one identifier only.</p>
+
+    <section class="regular-detail-panel history-focus" id="detail-panel" hidden>
+      <h3 class="regular-subhead">Days seen</h3>
+      <div id="calendar" class="day-calendar" aria-label="Sighting calendar"></div>
+
+      <h3 class="regular-subhead" id="day-chart-title">Times on selected day</h3>
+      <p class="hint tiny" id="day-chart-hint">Click a day on the calendar.</p>
+      <div id="day-chart" class="day-chart" hidden></div>
+      <ul id="day-times" class="day-times" hidden></ul>
+    </section>
+
+    <footer>
+      <p>Single-identifier history · America/New_York · calendar + intraday chart</p>
+      <p id="updated"></p>
+    </footer>
+  </div>
+  <script src="/chrome.js"></script>
+  <script src="/gps-status.js"></script>
+  <script src="/wifi-status.js"></script>
+  <script src="/nav-status.js"></script>
+  <script src="/calendar-ui.js"></script>
+  <script src="/history.js"></script>
+</body>
+</html>

@@ -133,6 +133,38 @@ def sync_from_cyt(cyt_db: Path, *, history_db: Path = HISTORY_DB, full: bool = F
         hist.close()
 
 
+def purge_stale_devices(*, history_db: Path = HISTORY_DB, before: float) -> dict:
+    """Remove probe_ssid rows for MACs whose newest last_seen is before ``before``."""
+    conn = _connect(history_db)
+    try:
+        with conn:
+            stale = conn.execute(
+                """
+                SELECT address FROM probe_ssid
+                GROUP BY address
+                HAVING MAX(last_seen) < ?
+                """,
+                (before,),
+            ).fetchall()
+            deleted = 0
+            if stale:
+                deleted = conn.execute(
+                    """
+                    DELETE FROM probe_ssid
+                    WHERE address IN (
+                        SELECT address FROM probe_ssid
+                        GROUP BY address
+                        HAVING MAX(last_seen) < ?
+                    )
+                    """,
+                    (before,),
+                ).rowcount
+            _meta_set(conn, "last_retention_purge_at", str(time.time()))
+        return {"deleted_pairs": int(deleted), "purged_devices": len(stale), "before": before}
+    finally:
+        conn.close()
+
+
 def probes_for_addresses(addresses: list[str], *, history_db: Path = HISTORY_DB) -> dict[str, list[dict]]:
     macs = sorted({(a or "").upper() for a in addresses if a})
     if not macs:

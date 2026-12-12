@@ -21,6 +21,22 @@ function ssidMapHref(ssid) {
   return `/map?ssid=${encodeURIComponent(ssid)}&auto=1`;
 }
 
+function historyHref(kind, key) {
+  const params = new URLSearchParams({kind, key});
+  return `/history?${params.toString()}`;
+}
+
+function historyLink(kind, key) {
+  const a = document.createElement("a");
+  a.className = "history-link";
+  a.href = historyHref(kind, key);
+  a.textContent = "History";
+  a.title = kind === "ssid"
+    ? `Calendar & patterns for SSID ${key}`
+    : `Calendar & patterns for ${key}`;
+  return a;
+}
+
 function ssidLink(ssid) {
   const a = document.createElement("a");
   a.className = "ssid-link";
@@ -41,6 +57,8 @@ function appendProbeNames(container, names, prefix) {
   list.forEach((name, idx) => {
     if (idx) container.append(document.createTextNode(", "));
     container.append(ssidLink(name));
+    container.append(document.createTextNode(" "));
+    container.append(historyLink("ssid", name));
   });
 }
 
@@ -160,7 +178,11 @@ function renderDevices(devices, nowSec) {
 
     const ident = document.createElement("div");
     ident.className = `ident status-text-${status}`;
-    ident.textContent = device.address;
+    ident.append(document.createTextNode(device.address || "—"));
+    if (device.address) {
+      ident.append(document.createTextNode(" "));
+      ident.append(historyLink("mac", device.address));
+    }
     left.append(ident);
 
     if (device.vendor) {
@@ -188,6 +210,8 @@ function renderDevices(devices, nowSec) {
       const li = document.createElement("li");
       if (item.ssid) {
         li.append(ssidLink(item.ssid));
+        li.append(document.createTextNode(" "));
+        li.append(historyLink("ssid", item.ssid));
         li.append(document.createTextNode(" "));
       } else {
         const span = document.createElement("span");

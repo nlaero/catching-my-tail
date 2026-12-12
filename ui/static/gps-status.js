@@ -1,6 +1,6 @@
 "use strict";
 
-/** Menu GPS status: server hardware/gpsd readiness + browser geolocation probe. */
+/** Menu GPS status: phone/browser location + USB/gpsd hardware, labeled separately. */
 (function () {
   const $ = (id) => document.getElementById(id);
   const box = $("gps-status");
@@ -9,17 +9,9 @@
   let serverGps = null;
   let browser = {
     state: "checking",
-    detail: "Probing browser geolocation…",
+    detail: "Checking permission…",
     accuracy_m: null,
   };
-
-  function esc(value) {
-    return String(value == null ? "" : value)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
 
   function pill(label, tone) {
     const span = document.createElement("span");
@@ -28,69 +20,86 @@
     return span;
   }
 
-  function toneFor(state) {
-    if (state === "fix" || state === "browser") return "ok";
-    if (state === "no_fix" || state === "device_present" || state === "checking") return "warn";
-    return "bad";
+  function browserSummary() {
+    if (browser.state === "fix") {
+      let text = "Phone/browser location: fix";
+      if (browser.accuracy_m != null) text += ` (±${Math.round(browser.accuracy_m)} m)`;
+      return { text, tone: "ok" };
+    }
+    if (browser.state === "denied") {
+      return { text: "Phone/browser location: permission denied", tone: "bad" };
+    }
+    if (browser.state === "unsupported") {
+      return { text: "Phone/browser location: not supported", tone: "bad" };
+    }
+    if (browser.state === "checking") {
+      return { text: "Phone/browser location: checking…", tone: "warn" };
+    }
+    return {
+      text: `Phone/browser location: ${browser.detail || "no fix"}`,
+      tone: "warn",
+    };
   }
 
-  function summaryLabel() {
-    const hw = (serverGps && serverGps.hardware && serverGps.hardware.state) || "unavailable";
-    if (browser.state === "fix") return { text: "GPS: browser · fix", tone: "ok", kind: "browser" };
-    if (hw === "no_fix") return { text: "GPS: hardware · no fix", tone: "warn", kind: "hardware" };
-    if (browser.state === "no_fix") return { text: "GPS: browser · no fix", tone: "warn", kind: "browser" };
-    if (browser.state === "denied" || browser.state === "unsupported") {
-      return { text: "GPS: unavailable", tone: "bad", kind: "unavailable" };
+  function usbSummary() {
+    const hw = (serverGps && serverGps.hardware) || {};
+    const state = hw.state || "unavailable";
+    if (state === "fix") {
+      return { text: "USB GPS: fix", tone: "ok", detail: hw.detail || "Hardware track active" };
     }
-    if (hw === "device_present") return { text: "GPS: hardware · not wired", tone: "warn", kind: "hardware" };
-    if (browser.state === "checking") return { text: "GPS: checking…", tone: "warn", kind: "checking" };
-    return { text: "GPS: unavailable", tone: "bad", kind: "unavailable" };
+    if (state === "no_fix") {
+      return { text: "USB GPS: no fix yet", tone: "warn", detail: hw.detail || "Dongle present; waiting for fix" };
+    }
+    if (state === "device_present") {
+      return { text: "USB GPS: dongle present", tone: "warn", detail: hw.detail || "Not wired to a live fix yet" };
+    }
+    if (state === "configured_no_device" || state === "gpsd_idle") {
+      return { text: "USB GPS: no dongle", tone: "bad", detail: hw.detail || "No USB serial GPS detected" };
+    }
+    return {
+      text: "USB GPS: unavailable",
+      tone: "bad",
+      detail: hw.detail || "No USB GPS dongle detected",
+    };
   }
 
   function paint() {
     box.replaceChildren();
-    const summary = summaryLabel();
-    box.append(pill(summary.text, summary.tone));
+    const phone = browserSummary();
+    const usb = usbSummary();
+    box.append(pill(phone.text, phone.tone));
+    box.append(pill(usb.text, usb.tone));
 
     const details = document.createElement("div");
     details.className = "gps-details";
 
-    const browserLine = document.createElement("p");
-    browserLine.className = "hint";
-    let browserText = `Browser: ${browser.detail}`;
-    if (browser.accuracy_m != null) browserText += ` (±${Math.round(browser.accuracy_m)} m)`;
-    browserLine.textContent = browserText;
-    details.append(browserLine);
-
-    if (serverGps) {
-      const hw = serverGps.hardware || {};
+    if (usb.detail) {
       const hwLine = document.createElement("p");
       hwLine.className = "hint";
-      hwLine.textContent = `Hardware: ${hw.detail || hw.state || "unknown"}`;
+      hwLine.textContent = `USB GPS detail: ${usb.detail}`;
       details.append(hwLine);
+    }
 
-      const alertLine = document.createElement("p");
-      alertLine.className = "hint gps-alert-note";
-      const geo = serverGps.mobile_geo || {};
-      if (geo.active) {
-        alertLine.textContent = `MOBILE geo boost active (≥ ${geo.separation_miles} mi, hardware track)`;
-      } else if (geo.armed_in_mobile) {
-        alertLine.textContent = `MOBILE geo armed (≥ ${geo.separation_miles} mi) — waiting for hardware GPS track (browser does not count)`;
-      } else {
-        alertLine.textContent = "Alerts: time-bucket always; multi-location boost only in MOBILE with hardware GPS";
-      }
-      details.append(alertLine);
+    const alertLine = document.createElement("p");
+    alertLine.className = "hint gps-alert-note";
+    const geo = (serverGps && serverGps.mobile_geo) || {};
+    if (geo.active) {
+      alertLine.textContent = `MOBILE geo boost active (≥ ${geo.separation_miles} mi, USB GPS track)`;
+    } else if (geo.armed_in_mobile) {
+      alertLine.textContent = `MOBILE geo armed (≥ ${geo.separation_miles} mi) — needs USB GPS track (phone/browser location does not count)`;
+    } else {
+      alertLine.textContent = "Alerts: time-bucket always; multi-location boost only in MOBILE with USB GPS";
+    }
+    details.append(alertLine);
 
-      if (serverGps.browser && serverGps.browser.mode_prefers_browser) {
-        const mapLine = document.createElement("p");
-        mapLine.className = "hint";
-        mapLine.textContent = "MOBILE map defaults use browser GPS when permitted.";
-        details.append(mapLine);
-      }
+    if (serverGps && serverGps.browser && serverGps.browser.mode_prefers_browser) {
+      const mapLine = document.createElement("p");
+      mapLine.className = "hint";
+      mapLine.textContent = "MOBILE map defaults can use phone/browser location when permitted. There is no in-app GPS permission toggle — grant/deny in the browser or OS.";
+      details.append(mapLine);
     }
 
     box.append(details);
-    box.dataset.gpsKind = summary.kind;
     box.dataset.gpsBrowser = browser.state;
     box.dataset.gpsHardware = (serverGps && serverGps.hardware && serverGps.hardware.state) || "";
   }
@@ -112,7 +121,7 @@
 
   function probeBrowser() {
     if (!navigator.geolocation) {
-      browser = { state: "unsupported", detail: "Geolocation API not available", accuracy_m: null };
+      browser = { state: "unsupported", detail: "not supported", accuracy_m: null };
       paint();
       return;
     }
@@ -120,7 +129,7 @@
       (pos) => {
         browser = {
           state: "fix",
-          detail: "Browser fix",
+          detail: "fix",
           accuracy_m: pos.coords && pos.coords.accuracy != null ? pos.coords.accuracy : null,
         };
         paint();
@@ -129,7 +138,7 @@
         const denied = err && (err.code === 1 || /denied/i.test(err.message || ""));
         browser = {
           state: denied ? "denied" : "no_fix",
-          detail: denied ? "Permission denied" : (err && err.message) || "No browser fix",
+          detail: denied ? "permission denied" : (err && err.message) || "no fix",
           accuracy_m: null,
         };
         paint();
@@ -138,7 +147,6 @@
     );
   }
 
-  // Expose for live overview refresh.
   window.cytGpsStatus = {
     applyServer(gps) {
       loadServer(gps);

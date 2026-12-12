@@ -1,5 +1,7 @@
 # CYT LAN stack (portable)
 
+**Version:** 0.2.2-portable-20261211
+
 Portable packaging of **Chasing Your Tail** core (`cyt` / `cyt_core`) plus the LAN UI on port **3424**.
 
 This tree is stripped of personal / runtime data: no observation DBs, probe history, GPS tracks, WiGLE secrets, map pins, ignore lists, Kismet logs, or host home paths baked as required defaults.
@@ -141,4 +143,4 @@ See `EXCLUDE.txt`. In short: `cyt.sqlite3*`, `probe_history.sqlite3`, `gps_track
 
 ## Version
 
-Package stamp: see `VERSION` (`0.2.1-portable-20261211`). Core package version is also in `cyt-core/pyproject.toml`.
+Package stamp: see `VERSION` (`0.2.2-portable-20261211`). Core package version is also in `cyt-core/pyproject.toml`.

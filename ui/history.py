@@ -156,6 +156,151 @@ def _summarize(row: sqlite3.Row, now: float) -> dict:
     }
 
 
+def lookup_mac_lifetime(
+    db_path: Path, macs: list[str], *, bucket_seconds: float
+) -> dict[str, dict]:
+    """Full-store lifetime stats for MACs (not window-scoped)."""
+    macs = sorted({m.upper() for m in macs if m})
+    if not macs:
+        return {}
+    bucket_seconds = float(bucket_seconds) if bucket_seconds and bucket_seconds > 0 else 300.0
+    try:
+        conn = connect_ro(db_path)
+    except sqlite3.Error:
+        return {}
+    out: dict[str, dict] = {}
+    try:
+        for i in range(0, len(macs), 200):
+            chunk = macs[i : i + 200]
+            placeholders = ",".join("?" * len(chunk))
+            sql = f"""
+                SELECT address,
+                       MIN(observed_at) AS first_seen,
+                       MAX(observed_at) AS last_seen,
+                       COUNT(*) AS observations,
+                       COUNT(DISTINCT CAST(observed_at / ? AS INTEGER)) AS time_buckets
+                FROM observations
+                WHERE address IN ({placeholders})
+                GROUP BY address
+            """
+            for row in conn.execute(sql, [bucket_seconds, *chunk]):
+                first = float(row["first_seen"])
+                last = float(row["last_seen"])
+                out[row["address"].upper()] = {
+                    "first_seen": first,
+                    "last_seen": last,
+                    "observations": int(row["observations"]),
+                    "time_buckets": int(row["time_buckets"] or 0),
+                    "span_seconds": max(0.0, last - first),
+                }
+    except sqlite3.Error:
+        return out
+    finally:
+        conn.close()
+    return out
+
+
+def lookup_ssid_lifetime(
+    db_path: Path, ssids: list[str], *, bucket_seconds: float
+) -> dict[str, dict]:
+    """Full-store lifetime stats for directed/probe SSIDs (not window-scoped)."""
+    ssids = sorted({s for s in ssids if s and s.strip()})
+    if not ssids:
+        return {}
+    bucket_seconds = float(bucket_seconds) if bucket_seconds and bucket_seconds > 0 else 300.0
+    try:
+        conn = connect_ro(db_path)
+    except sqlite3.Error:
+        return {}
+    out: dict[str, dict] = {}
+    try:
+        for i in range(0, len(ssids), 100):
+            chunk = ssids[i : i + 100]
+            placeholders = ",".join("?" * len(chunk))
+            sql = f"""
+                SELECT json_extract(body, '$.ssid') AS ssid,
+                       MIN(observed_at) AS first_seen,
+                       MAX(observed_at) AS last_seen,
+                       COUNT(*) AS observations,
+                       COUNT(DISTINCT CAST(observed_at / ? AS INTEGER)) AS time_buckets
+                FROM observations
+                WHERE json_extract(body, '$.ssid') IN ({placeholders})
+                  AND length(json_extract(body, '$.ssid')) > 0
+                GROUP BY ssid
+            """
+            for row in conn.execute(sql, [bucket_seconds, *chunk]):
+                if not row["ssid"]:
+                    continue
+                first = float(row["first_seen"])
+                last = float(row["last_seen"])
+                out[row["ssid"]] = {
+                    "first_seen": first,
+                    "last_seen": last,
+                    "observations": int(row["observations"]),
+                    "time_buckets": int(row["time_buckets"] or 0),
+                    "span_seconds": max(0.0, last - first),
+                }
+    except sqlite3.Error:
+        return out
+    finally:
+        conn.close()
+    return out
+
+
+def attach_lifetime_stats(
+    rows: list[dict], db_path: Path, *, bucket_seconds: float
+) -> list[dict]:
+    """Overwrite display obs/bucket/first_seen with full-store lifetime totals.
+
+    Preserves window-scoped analysis fields as ``window_*`` so alert ``state``
+    (computed from the mode window) is unchanged.
+    """
+    macs: list[str] = []
+    ssids: list[str] = []
+    for row in rows:
+        is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
+        if is_ssid:
+            name = row.get("ssid") or row.get("address")
+            if name:
+                ssids.append(name)
+        elif row.get("address"):
+            macs.append(row["address"])
+
+    mac_life = lookup_mac_lifetime(db_path, macs, bucket_seconds=bucket_seconds)
+    ssid_life = lookup_ssid_lifetime(db_path, ssids, bucket_seconds=bucket_seconds)
+
+    for row in rows:
+        # Keep window-scoped analysis numbers for debugging / evidence.
+        row["window_observations"] = row.get("observations")
+        row["window_time_buckets"] = row.get("time_buckets")
+        row["window_first_seen"] = row.get("first_seen") or row.get("first_observed_at")
+        row["window_last_seen"] = row.get("last_seen") or row.get("last_observed_at")
+        row["window_span_seconds"] = row.get("span_seconds")
+
+        is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid"
+        if is_ssid:
+            name = row.get("ssid") or row.get("address")
+            life = ssid_life.get(name) if name else None
+        else:
+            life = mac_life.get((row.get("address") or "").upper())
+
+        if not life:
+            row["lifetime"] = False
+            continue
+
+        row["lifetime"] = True
+        row["observations"] = life["observations"]
+        row["time_buckets"] = life["time_buckets"]
+        row["first_seen"] = life["first_seen"]
+        row["first_observed_at"] = life["first_seen"]
+        row["span_seconds"] = life["span_seconds"]
+        # Last seen: prefer lifetime max so hits/span stay coherent; window last
+        # remains in window_last_seen.
+        row["last_seen"] = life["last_seen"]
+        row["last_observed_at"] = life["last_seen"]
+    return rows
+
+
 def attach_history(rows: list[dict], db_path: Path, *, window_start: float, now: float | None = None) -> list[dict]:
     """Mutate/enrich result rows with a `history` object when prior sightings exist."""
     now = time.time() if now is None else now

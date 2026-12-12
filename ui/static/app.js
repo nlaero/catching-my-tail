@@ -17,6 +17,31 @@ function ssidMapHref(ssid) {
   return `/map?ssid=${encodeURIComponent(ssid)}&auto=1`;
 }
 
+function historyHref(kind, key) {
+  const params = new URLSearchParams({kind, key});
+  return `/history?${params.toString()}`;
+}
+
+function historyLink(kind, key) {
+  const a = document.createElement("a");
+  a.className = "history-link";
+  a.href = historyHref(kind, key);
+  a.textContent = "History";
+  a.title = kind === "ssid"
+    ? `Calendar & patterns for SSID ${key}`
+    : `Calendar & patterns for ${key}`;
+  return a;
+}
+
+function appendIdentWithHistory(container, {kind, key, primary}) {
+  if (primary) container.append(primary);
+  else container.append(document.createTextNode(key || "—"));
+  if (key) {
+    container.append(document.createTextNode(" "));
+    container.append(historyLink(kind, key));
+  }
+}
+
 function ssidLink(ssid, {className} = {}) {
   const a = document.createElement("a");
   a.className = className || "ssid-link";
@@ -37,6 +62,8 @@ function appendProbeNames(container, names, prefix) {
   list.forEach((name, idx) => {
     if (idx) container.append(document.createTextNode(", "));
     container.append(ssidLink(name));
+    container.append(document.createTextNode(" "));
+    container.append(historyLink("ssid", name));
   });
 }
 
@@ -263,10 +290,13 @@ function renderAlert(row) {
   ident.className = "ident";
   if (isSsid) {
     const name = row.ssid || row.address;
-    if (name) ident.append(ssidLink(name, {className: "ssid-link ident-link"}));
-    else ident.textContent = "—";
+    appendIdentWithHistory(ident, {
+      kind: "ssid",
+      key: name,
+      primary: name ? ssidLink(name, {className: "ssid-link ident-link"}) : null,
+    });
   } else {
-    ident.textContent = row.address;
+    appendIdentWithHistory(ident, {kind: "mac", key: row.address});
   }
   left.append(ident);
   if (!isSsid) left.append(vendorLine(row));
@@ -355,6 +385,8 @@ function allProbesList(row) {
     if (item.ssid) {
       li.append(ssidLink(name, {className: "ssid-link ident"}));
       li.append(document.createTextNode(" "));
+      li.append(historyLink("ssid", item.ssid));
+      li.append(document.createTextNode(" "));
     } else {
       const span = document.createElement("span");
       span.className = "ident";
@@ -381,10 +413,20 @@ function renderRecent(row) {
   ident.className = "ident";
   if (isSsid) {
     const name = row.label || row.ssid || row.address;
-    if (name) ident.append(ssidLink(name, {className: "ssid-link ident-link"}));
-    else ident.textContent = "—";
+    appendIdentWithHistory(ident, {
+      kind: "ssid",
+      key: name,
+      primary: name ? ssidLink(name, {className: "ssid-link ident-link"}) : null,
+    });
   } else {
-    ident.textContent = row.label || row.address;
+    const macText = row.label && row.label !== row.address
+      ? `${row.address} (${row.label})`
+      : (row.label || row.address);
+    appendIdentWithHistory(ident, {
+      kind: "mac",
+      key: row.address,
+      primary: macText ? document.createTextNode(macText) : null,
+    });
   }
   left.append(ident);
   if (!isSsid) left.append(vendorLine(row));
@@ -499,6 +541,7 @@ async function refresh({syncSort = false} = {}) {
     if (seq !== refreshSeq) return; // newer request superseded this one
     $("error").hidden = true;
     servicePills(data.services);
+    if (window.cytWifiStatus && data.wifi) window.cytWifiStatus.applyServer(data.wifi);
     if (window.cytGpsStatus && data.gps) window.cytGpsStatus.applyServer(data.gps);
     const storage = data.storage || {};
     const needsMode = !!data.needs_mode || !(data.mode && data.mode.id);

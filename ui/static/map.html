@@ -28,25 +28,29 @@
       <button type="button" class="nav-close" id="nav-close" aria-label="Close menu">×</button>
     </div>
 
-    <section class="nav-block">
-      <h2 class="nav-heading">Mode</h2>
-      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
+    <section class="nav-block nav-block-links">
+      <ul class="site-nav-list">
+        <li><a href="/">Live Capture</a></li>
+        <li><a href="/map" aria-current="page">SSID Location Map</a></li>
+        <li><a href="/probe-history">Probe History Log</a></li>
+        <li><a href="/regular">Devices Regularly Seen</a></li>
+        <li><a href="/ignore">Ignore list</a></li>
+        <li><a href="/settings">Settings</a></li>
+        <li><a href="/help">Operating Instructions</a></li>
+      </ul>
     </section>
 
-    <ul class="site-nav-list">
-      <li><a href="/">Live UI</a></li>
-      <li><a href="/map" aria-current="page">SSID Location Map</a></li>
-      <li><a href="/probe-history">Probe History Log</a></li>
-      <li><a href="/ignore">Ignore list</a></li>
-      <li><a href="/settings">Settings</a></li>
-      <li><a href="/help">Operating Instructions</a></li>
-    </ul>
-
-    <section class="nav-block">
+    <section class="nav-block nav-block-connection">
       <h2 class="nav-heading">Connection status</h2>
       <div class="services" id="services" aria-label="Service status"></div>
+      <div class="wifi-status" id="wifi-status" aria-label="Capture adapter status"></div>
       <div class="gps-status" id="gps-status" aria-label="GPS status"></div>
       <div class="meta" id="meta"></div>
+    </section>
+
+    <section class="nav-block nav-block-mode">
+      <h2 class="nav-heading">Mode</h2>
+      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
     </section>
   </nav>
 
@@ -133,6 +137,7 @@
           integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
   <script src="/chrome.js"></script>
   <script src="/gps-status.js"></script>
+  <script src="/wifi-status.js"></script>
   <script src="/nav-status.js"></script>
   <script src="/map.js"></script>
 </body>

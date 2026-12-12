@@ -18,9 +18,20 @@ from zoneinfo import ZoneInfo
 from cyt_core.model import Rules, address as normalize_mac
 from cyt_core.store import Store
 
-from history import attach_history, list_sessions
+from history import attach_history, attach_lifetime_stats, list_sessions
 from oui import enrich_mac_fields, load_manuf, manuf_source
-from probe_history import list_probe_devices, probes_for_addresses, sync_from_cyt
+from probe_history import HISTORY_DB, list_probe_devices, probes_for_addresses, sync_from_cyt
+from retention import (
+    RETENTION_DAYS,
+    retention_public_status,
+    run_retention_purge,
+)
+from regularity import (
+    entity_day_chart,
+    entity_regularity_detail,
+    list_regular_devices,
+    normalize_kind,
+)
 from map_locations import (
     clear_travel_location,
     get_home,
@@ -31,6 +42,7 @@ from map_locations import (
 )
 from gps_track import (
     DEFAULT_GEO_MILES,
+    TRACK_PATH,
     annotate_geo_alerts,
     clamp_geo_miles,
     miles_to_meters,
@@ -45,7 +57,7 @@ from wigle import (
     search_ssid as wigle_search_ssid,
     test_credentials as wigle_test_credentials,
 )
-from hardware import hardware_status
+from hardware import capture_adapter_status, hardware_status
 
 ROOT = Path(__file__).resolve().parent
 # Portable defaults: prefer env; otherwise CYT_HOME (parent of ui/) or ../ next to this tree.
@@ -53,6 +65,32 @@ CYT_HOME = Path(os.environ.get("CYT_HOME", str(ROOT.parent)))
 DB_PATH = Path(os.environ.get("CYT_DB", str(CYT_HOME / "cyt.sqlite3")))
 KISMET_LOG_DIR = Path(os.environ.get("KISMET_LOG_DIR", str(CYT_HOME / "kismet_logs")))
 INGEST_UNIT = Path(os.environ.get("CYT_INGEST_UNIT", "/etc/systemd/system/cyt-ingest.service"))
+
+
+def maybe_run_retention(*, force: bool = False) -> dict:
+    """Purge devices/logs last seen (or mtime) older than ~6 months. Never touches ignores."""
+    try:
+        result = run_retention_purge(
+            cyt_db=DB_PATH,
+            probe_history_db=HISTORY_DB,
+            gps_track=TRACK_PATH,
+            kismet_log_dir=KISMET_LOG_DIR,
+            force=force,
+        )
+        if not result.get("skipped"):
+            cyt = result.get("cyt") or {}
+            probe = result.get("probe_history") or {}
+            print(
+                "retention_purge: "
+                f"cyt_devices={cyt.get('purged_devices', 0)} cyt_rows={cyt.get('deleted_observations', 0)} "
+                f"probe_devices={probe.get('purged_devices', 0)} "
+                f"kismet_files={len((result.get('kismet_logs') or {}).get('deleted_files') or [])}",
+                flush=True,
+            )
+        return result
+    except Exception as exc:
+        print(f"retention_purge failed: {exc}", flush=True)
+        return {"ok": False, "error": str(exc)}
 SETTINGS_PATH = Path(os.environ.get("CYT_SETTINGS", str(ROOT / "settings.json")))
 IGNORED_SSIDS_PATH = Path(os.environ.get("CYT_IGNORED_SSIDS", str(ROOT / "ignored_ssids.json")))
 STATIC = ROOT / "static"
@@ -147,10 +185,15 @@ DATA_HELP = (
     "Collection does not start on a fresh boot until you pick HOME, MOBILE, or TRAVEL. "
     "If a mode is already saved in settings.json, cyt-ui resumes that mode on start "
     "(starts kismet-cyt + cyt-ingest with the matching session). "
-    f"Observations live in {DB_PATH} and persist across days and reboots "
-    "(until you Clear trip data or clear from Settings — no automatic retention wipe). "
+    f"Observations live in {DB_PATH} and persist across days and reboots. "
+    f"Automatic retention: devices (and their rows) last seen more than {RETENTION_DAYS} days "
+    "(~6 months) are purged from the CYT store, probe history, GPS track file, and aged "
+    "Kismet .kismet logs. The known/ignore list is never auto-cleared. "
+    "You can still Clear trip data or Full wipe from Settings. "
     "Live recurrence alerts stay mode-window-scoped and are decided by time buckets + span — "
     "not by GPS location (Kismet ingest does not attach positions). "
+    "Displayed obs/bucket/first-seen totals are lifetime from the store (until purge/Clear); "
+    "alert membership still uses the mode window only. "
     "In every mode, non-ignored identifiers can alert; rows also flag prior sightings "
     "(“also seen N days ago / prior session”). "
     "Recent activity Hours/Minutes in Settings only change that list’s display lookback. "
@@ -971,7 +1014,7 @@ def sort_rows(rows: list, sort: str, *, geo_boost: bool = False) -> list:
         key = lambda r: (r.get("observations") or 0, r.get("last_seen") or 0)
         ranked = sorted(rows, key=key, reverse=True)
     elif sort == "first_seen":
-        # Earliest first-seen first (who appeared soonest in the window).
+        # Earliest lifetime first-seen first (display totals are store-wide).
         key = lambda r: r.get("first_seen") or 0
         ranked = sorted(rows, key=key, reverse=False)
     elif sort == "buckets":
@@ -1006,6 +1049,12 @@ def summarize_recent(results: list, limit: int = 40, sort: str = "last_seen") ->
                 "last_seen": row.get("last_seen"),
                 "first_observed_at": row.get("first_observed_at"),
                 "last_observed_at": row.get("last_observed_at"),
+                "lifetime": row.get("lifetime"),
+                "window_observations": row.get("window_observations"),
+                "window_time_buckets": row.get("window_time_buckets"),
+                "window_first_seen": row.get("window_first_seen"),
+                "window_last_seen": row.get("window_last_seen"),
+                "window_span_seconds": row.get("window_span_seconds"),
                 "directed_ssids": row.get("directed_ssids") or [],
                 "all_probes": row.get("all_probes") or [],
                 "all_probe_names": row.get("all_probe_names") or [],
@@ -1083,8 +1132,20 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/ignore":
                 body = (STATIC / "ignore.html").read_bytes()
                 return self._send(200, body, "text/html")
+            if url.path == "/regular":
+                body = (STATIC / "regular.html").read_bytes()
+                return self._send(200, body, "text/html")
+            if url.path == "/history":
+                body = (STATIC / "history.html").read_bytes()
+                return self._send(200, body, "text/html")
             if url.path == "/probe-history.js":
                 return self._send(200, (STATIC / "probe-history.js").read_bytes(), "text/javascript")
+            if url.path == "/regular.js":
+                return self._send(200, (STATIC / "regular.js").read_bytes(), "text/javascript")
+            if url.path == "/history.js":
+                return self._send(200, (STATIC / "history.js").read_bytes(), "text/javascript")
+            if url.path == "/calendar-ui.js":
+                return self._send(200, (STATIC / "calendar-ui.js").read_bytes(), "text/javascript")
             if url.path == "/map.js":
                 return self._send(200, (STATIC / "map.js").read_bytes(), "text/javascript")
             if url.path == "/help.js":
@@ -1099,6 +1160,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, (STATIC / "nav-status.js").read_bytes(), "text/javascript")
             if url.path == "/gps-status.js":
                 return self._send(200, (STATIC / "gps-status.js").read_bytes(), "text/javascript")
+            if url.path == "/wifi-status.js":
+                return self._send(200, (STATIC / "wifi-status.js").read_bytes(), "text/javascript")
             if url.path == "/app.js":
                 return self._send(200, (STATIC / "app.js").read_bytes(), "text/javascript")
             if url.path == "/style.css":
@@ -1117,6 +1180,7 @@ class Handler(BaseHTTPRequestHandler):
                         "manuf_prefixes": len(load_manuf()),
                         "services": service_status(),
                         "gps": gps_status(),
+                        "wifi": capture_adapter_status(),
                     },
                 )
             if url.path == "/api/gps":
@@ -1147,6 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
                     entry.update(enrich_mac_fields(entry.get("address")))
                 return self._json(200, {"known": known, "ignored_ssids": ignored_ssids()})
             if url.path == "/api/overview":
+                maybe_run_retention()
                 query = parse_qs(url.query)
                 cfg = settings()
                 rules = build_rules(query, cfg)
@@ -1174,6 +1239,8 @@ class Handler(BaseHTTPRequestHandler):
                 results = [enrich_row(r) for r in filter_results(report.get("results") or [], ssid_block)]
                 results = annotate_geo_alerts(results, geo_meta=geo_meta, mobile=bool(is_mobile))
                 attach_probe_history(results)
+                # Display totals from full store; alert state stays window-scoped above.
+                attach_lifetime_stats(results, DB_PATH, bucket_seconds=float(rules.bucket_seconds))
                 window_start = now - float(rules.window_seconds)
                 # History flags in every mode; ignore/known lists remain the exclude path.
                 if mode_selected:
@@ -1190,6 +1257,7 @@ class Handler(BaseHTTPRequestHandler):
                 observed = [r for r in results if r.get("state") == "observed"]
                 probes = probe_rows(results, 80, sort) if mode_selected else []
                 attach_probe_history(probes)
+                attach_lifetime_stats(probes, DB_PATH, bucket_seconds=float(rules.bucket_seconds))
                 history_hits = sum(1 for r in results if r.get("history"))
 
                 # Recent list is display-only lookback — does not change alert determination.
@@ -1208,6 +1276,9 @@ class Handler(BaseHTTPRequestHandler):
                         enrich_row(r) for r in filter_results(recent_report.get("results") or [], ssid_block)
                     ]
                     attach_probe_history(recent_rows)
+                    attach_lifetime_stats(
+                        recent_rows, DB_PATH, bucket_seconds=float(recent_rules.bucket_seconds)
+                    )
                     attach_history(
                         recent_rows, DB_PATH, window_start=now - recent_secs, now=now
                     )
@@ -1237,6 +1308,7 @@ class Handler(BaseHTTPRequestHandler):
                         "observed_sample": summarize_recent(observed, 30, sort) if mode_selected else [],
                         "services": service_status(),
                         "gps": gps_status(),
+                        "wifi": capture_adapter_status(),
                         "mobile_geo": geo_meta,
                         "settings": {**cfg, "sort": sort},
                         "mode": selected,
@@ -1254,6 +1326,50 @@ class Handler(BaseHTTPRequestHandler):
                         "interpretation": report.get("interpretation"),
                     },
                 )
+            if url.path == "/api/regular":
+                query = parse_qs(url.query)
+                include_ignored = (query.get("include_ignored") or ["0"])[0].lower() in {
+                    "1", "true", "yes", "on",
+                }
+                with open_store() as store:
+                    known = store.known("list")
+                payload = list_regular_devices(
+                    DB_PATH,
+                    known=known,
+                    ignored_ssids=ignored_ssids(),
+                    include_emerging=True,
+                    include_ignored=include_ignored,
+                )
+                for row in payload.get("regular", []) + payload.get("emerging", []):
+                    if row.get("kind") == "mac" and row.get("address"):
+                        row.update(enrich_mac_fields(row.get("address")))
+                return self._json(200, payload)
+            if url.path == "/api/regular/device":
+                query = parse_qs(url.query)
+                kind = normalize_kind((query.get("kind") or ["mac"])[0])
+                key = (query.get("key") or query.get("address") or query.get("ssid") or [""])[0]
+                if not key:
+                    raise ValueError("key (or address/ssid) is required")
+                with open_store() as store:
+                    known = store.known("list")
+                detail = entity_regularity_detail(
+                    DB_PATH,
+                    kind=kind,
+                    key=key,
+                    known=known,
+                    ignored_ssids=ignored_ssids(),
+                )
+                if detail.get("kind") == "mac" and detail.get("address"):
+                    detail.update(enrich_mac_fields(detail.get("address")))
+                return self._json(200, detail)
+            if url.path == "/api/regular/day":
+                query = parse_qs(url.query)
+                kind = normalize_kind((query.get("kind") or ["mac"])[0])
+                key = (query.get("key") or query.get("address") or query.get("ssid") or [""])[0]
+                day = (query.get("day") or [""])[0]
+                if not key or not day:
+                    raise ValueError("key (or address/ssid) and day are required")
+                return self._json(200, entity_day_chart(DB_PATH, kind=kind, key=key, day=day))
             if url.path == "/api/probe-history":
                 sync = sync_from_cyt(DB_PATH)
                 with open_store() as store:
@@ -1285,6 +1401,7 @@ class Handler(BaseHTTPRequestHandler):
                 hw["services"] = service_status()
                 return self._json(200, hw)
             if url.path == "/api/settings/bundle":
+                maybe_run_retention()
                 cfg = settings()
                 with open_store() as store:
                     storage = store.status()
@@ -1309,6 +1426,7 @@ class Handler(BaseHTTPRequestHandler):
                         "manuf_source": manuf_source(),
                         "manuf_prefixes": len(load_manuf()),
                         "storage": storage,
+                        "retention": retention_public_status(),
                         "display_timezone": "America/New_York",
                         "clear_preview": travel_clear_preview() if cfg.get("mode") == "TRAVEL" else None,
                         "paths": {
@@ -1316,6 +1434,8 @@ class Handler(BaseHTTPRequestHandler):
                             "wigle_env": str(Path(os.environ.get("WIGLE_ENV_FILE", str(ROOT / "wigle.env")))),
                             "map_locations": str(Path(os.environ.get("CYT_MAP_LOCATIONS", str(ROOT / "map_locations.json")))),
                             "gps_track": str(Path(os.environ.get("CYT_GPS_TRACK", str(ROOT / "gps_track.jsonl")))),
+                            "probe_history": str(HISTORY_DB),
+                            "kismet_logs": str(KISMET_LOG_DIR),
                             "db": str(DB_PATH),
                         },
                     },
@@ -1588,6 +1708,8 @@ def main():
         save_json(SETTINGS_PATH, DEFAULT_SETTINGS)
     if not IGNORED_SSIDS_PATH.exists():
         save_json(IGNORED_SSIDS_PATH, [])
+
+    maybe_run_retention(force=True)
 
     boot = boot_collection_policy()
     print(f"boot_collection_policy: {boot.get('action')} mode={boot.get('mode')}", flush=True)

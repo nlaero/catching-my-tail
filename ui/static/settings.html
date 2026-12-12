@@ -26,25 +26,28 @@
       <button type="button" class="nav-close" id="nav-close" aria-label="Close menu">×</button>
     </div>
 
-    <section class="nav-block">
-      <h2 class="nav-heading">Mode</h2>
-      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
+    <section class="nav-block nav-block-links">
+      <ul class="site-nav-list">
+        <li><a href="/">Live Capture</a></li>
+        <li><a href="/map">SSID Location Map</a></li>
+        <li><a href="/probe-history">Probe History Log</a></li>
+        <li><a href="/regular">Devices Regularly Seen</a></li>
+        <li><a href="/ignore">Ignore list</a></li>
+        <li><a href="/settings" aria-current="page">Settings</a></li>
+        <li><a href="/help">Operating Instructions</a></li>
+      </ul>
     </section>
 
-    <ul class="site-nav-list">
-      <li><a href="/">Live UI</a></li>
-      <li><a href="/map">SSID Location Map</a></li>
-      <li><a href="/probe-history">Probe History Log</a></li>
-      <li><a href="/ignore">Ignore list</a></li>
-      <li><a href="/settings" aria-current="page">Settings</a></li>
-      <li><a href="/help">Operating Instructions</a></li>
-    </ul>
-
-    <section class="nav-block">
+    <section class="nav-block nav-block-connection">
       <h2 class="nav-heading">Connection status</h2>
       <div class="services" id="services" aria-label="Service status"></div>
       <div class="gps-status" id="gps-status" aria-label="GPS status"></div>
       <div class="meta" id="meta"></div>
+    </section>
+
+    <section class="nav-block nav-block-mode">
+      <h2 class="nav-heading">Mode</h2>
+      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
     </section>
   </nav>
 
@@ -167,7 +170,10 @@
       <h3>Other</h3>
       <p class="hint">Display timezone: <strong id="display-tz">America/New_York</strong></p>
       <p class="hint" id="oui-note"></p>
+
+      <h4>Data retention</h4>
       <p class="hint" id="retention-note"></p>
+      <p class="hint" id="retention-detail"></p>
 
       <h4>Ignore list</h4>
       <p class="hint">MACs and SSIDs excluded from alerts live on their own page (per-row Remove + Remove all).</p>
@@ -192,11 +198,12 @@
     </section>
 
     <footer>
-      <p><a href="/">← Back to live UI</a></p>
+      <p><a href="/">← Back to Live Capture</a></p>
     </footer>
   </div>
   <script src="/chrome.js"></script>
   <script src="/gps-status.js"></script>
+  <script src="/wifi-status.js"></script>
   <script src="/nav-status.js"></script>
   <script src="/settings.js"></script>
 </body>

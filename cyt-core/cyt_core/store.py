@@ -102,6 +102,23 @@ class Store:
                     (SELECT identity FROM observations ORDER BY observed_at, identity LIMIT ?)""", (excess,)).rowcount
         return removed
 
+    def purge_inactive_devices(self, before):
+        """Delete every observation for devices whose last sighting is before ``before``.
+
+        Does not modify the known/ignore table. Call inside a writer transaction
+        or wrap with ``with self.db:``.
+        """
+        number(before, "inactive device cutoff")
+        return self.db.execute(
+            """DELETE FROM observations
+               WHERE (protocol, address) IN (
+                   SELECT protocol, address FROM observations
+                   GROUP BY protocol, address
+                   HAVING MAX(observed_at) < ?
+               )""",
+            (before,),
+        ).rowcount
+
     def report(self, *, at, rules, ignored=()):
         number(at, "at")
         known = [(r[0], r[1]) for r in self.db.execute("SELECT protocol, address FROM known")]

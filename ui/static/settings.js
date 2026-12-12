@@ -127,8 +127,18 @@ async function load() {
   $("display-tz").textContent = data.display_timezone || "America/New_York";
   $("oui-note").textContent = `OUI/vendor: ${data.manuf_source || "unavailable"} (${data.manuf_prefixes || 0} prefixes)`;
   const storage = data.storage || {};
+  const retention = data.retention || {};
+  const days = retention.retention_days != null ? retention.retention_days : 183;
   $("retention-note").textContent =
-    `Store: ${storage.observations || 0} observations · auto-retention off (Clear trip / Settings clear only) · max_events_on_write ${storage.max_events_on_write ?? "—"} · state ${storage.state || "—"}`;
+    `Store: ${storage.observations || 0} observations · state ${storage.state || "—"} · max_events_on_write ${storage.max_events_on_write ?? "—"}`;
+  const detail = $("retention-detail");
+  if (detail) {
+    detail.innerHTML =
+      `Automatic purge: devices <strong>last seen more than ${esc(days)} days (~6 months)</strong> are removed from the CYT store and probe history. ` +
+      `Aged GPS track points and Kismet <code>.kismet</code> logs (by file age; newest kept) are cleaned the same way. ` +
+      `<strong>Ignore lists are never auto-cleared</strong>. ` +
+      `Explicit Clear trip / Full wipe in Settings still deletes on demand.`;
+  }
 
   $("home-current").textContent = locLine("Home", data.home);
   if (data.home && data.home.address) $("home-address").value = data.home.address;
@@ -177,6 +187,9 @@ async function load() {
   const paths = data.paths || {};
   $("paths-block").textContent = Object.entries(paths).map(([k, v]) => `${k}: ${v}`).join("\n");
 
+  if (window.cytWifiStatus && data.hardware && data.hardware.wifi) {
+    window.cytWifiStatus.applyServer(data.hardware.wifi);
+  }
   if (window.cytGpsStatus && data.gps) window.cytGpsStatus.applyServer(data.gps);
 }
 
