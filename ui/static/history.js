@@ -128,7 +128,7 @@ async function loadFocused() {
   $("day-chart-hint").hidden = false;
   $("detail-title").textContent = `History · ${key}`;
   $("detail-typically").textContent = "Loading…";
-  document.title = `History · ${key} · Catching Your Tail`;
+  document.title = `History · ${key} · Catching Your Tail -Nate's Mod`;
 
   try {
     const detail = await api(
@@ -143,6 +143,7 @@ async function loadFocused() {
       `${detail.observations || 0} obs · ${detail.days_seen || 0} days · ` +
       `first ${when(detail.first_seen)} · last ${when(detail.last_seen)}` +
       (detail.ignored ? " · ignored" : "") +
+      ` · ${(window.cytBand && window.cytBand.label(detail)) || detail.band_label || "band unknown"}` +
       ` · ${detail.timezone || TZ}`;
     if (!detail.found) {
       $("detail-typically").textContent = "No observations found for this identifier in the store.";

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1410">
-  <title>Seen in period · Catching Your Tail</title>
+  <title>Seen in period · Catching Your Tail -Nate's Mod</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
@@ -15,7 +15,7 @@
     <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu">
       <span class="nav-toggle-bars" aria-hidden="true"></span>
     </button>
-    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail</a></h1>
+    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail -Nate's Mod</a></h1>
   </header>
 
   <div class="nav-backdrop is-closed" id="nav-backdrop" aria-hidden="true"></div>
@@ -29,11 +29,13 @@
     <section class="nav-block nav-block-links">
       <ul class="site-nav-list">
         <li><a href="/">Live Capture</a></li>
+        <li><a href="/survey">Site Survey</a></li>
         <li><a href="/map">SSID Location Map</a></li>
         <li><a href="/probe-history">Probe History Log</a></li>
         <li><a href="/regular">Devices Regularly Seen</a></li>
         <li><a href="/seen" aria-current="page">Seen in period</a></li>
         <li><a href="/ignore">Ignore list</a></li>
+        <li><a href="/tags">Tags</a></li>
         <li><a href="/settings">Settings</a></li>
         <li><a href="/help">Operating Instructions</a></li>
       </ul>
@@ -58,6 +60,7 @@
     <p class="hint">
       MACs and <strong>probe / requested SSIDs</strong> (not AP beacons) observed in a date/time range.
       Times use <strong>America/New_York</strong>. Ignored MACs and ignored probe SSIDs are hidden by default.
+      <strong>Passerby</strong> is a label for this range only (exactly 2 observations with ≥15 minutes between them) — not a permanent device label.
     </p>
 
     <form class="filter-bar filter-bar-stack" id="range-form">
@@ -98,6 +101,7 @@
   <script src="/gps-status.js"></script>
   <script src="/wifi-status.js"></script>
   <script src="/nav-status.js"></script>
+  <script src="/band.js"></script>
   <script src="/seen.js"></script>
 </body>
 </html>

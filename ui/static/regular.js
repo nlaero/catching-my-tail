@@ -58,6 +58,7 @@ function deviceButton(row, {regular}) {
     <span class="regular-device-mac">${esc(entityTitle(row))}</span>
     <span class="regular-device-pattern">${esc(row.typically_seen || (regular ? "" : `${row.days_seen} day(s) · ${row.observations} hits`))}</span>
     <span class="regular-device-meta">${esc(kindLabel)} · ${esc(row.protocol || "wifi")}${row.ignored ? " · ignored" : ""} · last ${esc(when(row.last_seen))}</span>
+    <span class="regular-device-band">${esc((window.cytBand && window.cytBand.label(row)) || row.band_label || "band unknown")}</span>
   `;
   btn.addEventListener("click", () => selectEntity(row.kind || "mac", row.key || row.address || row.ssid));
   return btn;
@@ -186,7 +187,8 @@ async function selectEntity(kind, key) {
     $("detail-meta").textContent =
       `${detail.observations || 0} obs · ${detail.days_seen || 0} days · ` +
       `first ${when(detail.first_seen)} · last ${when(detail.last_seen)}` +
-      (detail.ignored ? " · ignored" : "");
+      (detail.ignored ? " · ignored" : "") +
+      ` · ${(window.cytBand && window.cytBand.label(detail)) || detail.band_label || "band unknown"}`;
     paintCalendar(detail.calendar || {days: [], months: []});
     const days = (detail.calendar && detail.calendar.days) || [];
     if (days.length) await selectDay(days[days.length - 1].date);

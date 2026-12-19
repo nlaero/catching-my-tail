@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,6 +10,10 @@ from zoneinfo import ZoneInfo
 
 # Display zone for day-bucketing (Nathan / America/New_York).
 DISPLAY_TZ = ZoneInfo("America/New_York")
+
+_sessions_lock = threading.Lock()
+_sessions_cache: dict[str, tuple[float, list[dict]]] = {}
+_SESSIONS_TTL_SECONDS = 120.0
 
 
 def _day_key(ts: float) -> str:
@@ -29,29 +34,56 @@ def connect_ro(db_path: Path) -> sqlite3.Connection:
 
 
 def list_sessions(db_path: Path) -> list[dict]:
-    """Distinct CYT sessions seen in the store (from observation bodies + sources)."""
+    """Distinct CYT sessions — prefer cheap ``sources`` rollup; fall back to observations.
+
+    Cached briefly — full-table json_extract GROUP BY is too expensive for Live polls.
+    """
+    key = str(Path(db_path).resolve())
+    now = time.time()
+    with _sessions_lock:
+        hit = _sessions_cache.get(key)
+        if hit and now - hit[0] < _SESSIONS_TTL_SECONDS:
+            return list(hit[1])
     try:
         conn = connect_ro(db_path)
     except sqlite3.Error:
         return []
     try:
+        # Fast path: sources table is tiny vs 1M+ observation bodies.
         rows = conn.execute(
             """
-            SELECT json_extract(body, '$.session') AS session,
-                   MIN(observed_at) AS first_seen,
-                   MAX(observed_at) AS last_seen,
-                   COUNT(*) AS observations
-            FROM observations
-            WHERE json_extract(body, '$.session') IS NOT NULL
+            SELECT session,
+                   MIN(checked_at) AS first_seen,
+                   MAX(COALESCE(last_packet_at, checked_at)) AS last_seen,
+                   SUM(inserted) AS observations
+            FROM sources
+            WHERE session IS NOT NULL AND session != ''
             GROUP BY session
             ORDER BY last_seen DESC
             """
         ).fetchall()
-        return [dict(r) for r in rows if r["session"]]
+        out = [dict(r) for r in rows if r["session"]]
+        if not out:
+            rows = conn.execute(
+                """
+                SELECT json_extract(body, '$.session') AS session,
+                       MIN(observed_at) AS first_seen,
+                       MAX(observed_at) AS last_seen,
+                       COUNT(*) AS observations
+                FROM observations
+                WHERE json_extract(body, '$.session') IS NOT NULL
+                GROUP BY session
+                ORDER BY last_seen DESC
+                """
+            ).fetchall()
+            out = [dict(r) for r in rows if r["session"]]
     except sqlite3.Error:
         return []
     finally:
         conn.close()
+    with _sessions_lock:
+        _sessions_cache[key] = (time.time(), out)
+    return list(out)
 
 
 def lookup_mac_history(db_path: Path, macs: list[str], *, before: float, now: float | None = None) -> dict[str, dict]:

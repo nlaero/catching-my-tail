@@ -179,6 +179,7 @@ function renderDevices(devices, nowSec) {
     ident.className = `ident status-text-${status}`;
     ident.append(document.createTextNode(device.address || "—"));
     main.append(ident);
+    if (window.cytBand) window.cytBand.append(main, device);
 
     if (device.vendor) {
       const vendor = document.createElement("div");

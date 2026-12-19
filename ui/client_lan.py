@@ -17,12 +17,71 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 NETCTL = Path(os.environ.get("CYT_NETCTL", str(ROOT / "bin" / "cyt-netctl")))
 DEFAULT_HOSTNAME = "CYT"
-MODES = ("HOME", "MOBILE", "TRAVEL")
+MODES = ("HOME", "MOBILE", "TRAVEL", "SITE_SURVEY")
 
 _lock = threading.RLock()
 _last_auto: dict | None = None
 _last_join: dict | None = None
 _autoconnect_primed = False
+# After a manual mode click, suppress SSID auto-switch so the choice sticks.
+_MANUAL_MODE_LOCK_SECONDS = 1800.0
+_manual_mode_until = 0.0
+_manual_mode_id: str | None = None
+# Optional: persist lock across cyt-ui restarts (settings.json via callback).
+_persist_lock_cb = None
+
+
+def set_manual_mode_lock_persister(cb) -> None:
+    """Register ``cb(payload: dict | None)`` to write/clear ``manual_mode_lock`` in settings."""
+    global _persist_lock_cb
+    _persist_lock_cb = cb
+
+
+def restore_manual_mode_lock(payload: dict | None) -> None:
+    """Load a previously persisted lock (e.g. from settings.json on startup)."""
+    global _manual_mode_until, _manual_mode_id
+    if not isinstance(payload, dict):
+        return
+    mid = (payload.get("mode") or "").strip().upper() or None
+    try:
+        until = float(payload.get("until") or 0)
+    except (TypeError, ValueError):
+        return
+    if not mid or until <= time.time():
+        return
+    with _lock:
+        _manual_mode_id = mid
+        _manual_mode_until = until
+
+
+def note_manual_mode_choice(mode_id: str | None, *, ttl: float = _MANUAL_MODE_LOCK_SECONDS) -> None:
+    """Remember a user-initiated mode pick; auto-switch backs off until ttl expires."""
+    global _manual_mode_until, _manual_mode_id
+    mid = (mode_id or "").strip().upper() or None
+    with _lock:
+        _manual_mode_id = mid
+        _manual_mode_until = time.time() + float(ttl) if mid else 0.0
+        snapshot = (
+            {"mode": _manual_mode_id, "until": _manual_mode_until}
+            if mid and _manual_mode_until > time.time()
+            else None
+        )
+    cb = _persist_lock_cb
+    if cb:
+        try:
+            cb(snapshot)
+        except Exception:  # noqa: BLE001 — persistence must not break mode switch
+            pass
+
+
+def manual_mode_lock_status() -> dict:
+    with _lock:
+        remaining = max(0.0, _manual_mode_until - time.time())
+        return {
+            "active": remaining > 0 and bool(_manual_mode_id),
+            "mode": _manual_mode_id,
+            "remaining_seconds": remaining,
+        }
 
 
 def _netctl(args: list[str], *, timeout: int = 90) -> dict:
@@ -301,11 +360,24 @@ def maybe_auto_switch_mode(settings_loader, apply_mode_cb, settings_saver=None) 
             "iface": status.get("iface"),
             "ip4": status.get("ip4"),
         }
+        lock = manual_mode_lock_status()
+        if lock.get("active"):
+            _last_auto = {
+                **result,
+                "action": "blocked_manual",
+                "manual_mode": lock.get("mode"),
+                "manual_remaining_seconds": lock.get("remaining_seconds"),
+            }
+            return _last_auto
         if not target:
             _last_auto = {**result, "action": "no_mapping"}
             return _last_auto
         if current == target:
             _last_auto = {**result, "action": "already"}
+            return _last_auto
+        # SITE SURVEY is deliberate case/site work — never auto-leave it.
+        if current == "SITE_SURVEY":
+            _last_auto = {**result, "action": "blocked_survey"}
             return _last_auto
         applied = apply_mode_cb(target)
         _last_auto = {**result, "action": "switched", "applied": True, "mode": target}

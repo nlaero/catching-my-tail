@@ -119,9 +119,16 @@ class Store:
             (before,),
         ).rowcount
 
-    def report(self, *, at, rules, ignored=()):
+    def report(self, *, at, rules, ignored=(), include_known=False):
+        """Analyze the observation window.
+
+        By default the persisted ``known`` table is treated as ignored (alert path).
+        Pass ``include_known=True`` for Live Activity / presence lists so baselined
+        devices still appear while on-air.
+        """
         number(at, "at")
-        known = [(r[0], r[1]) for r in self.db.execute("SELECT protocol, address FROM known")]
+        known_rows = [(r[0], r[1]) for r in self.db.execute("SELECT protocol, address FROM known")]
+        known = [] if include_known else known_rows
         rows = self.db.execute("""SELECT body FROM observations WHERE observed_at BETWEEN ? AND ?
             ORDER BY observed_at, identity LIMIT 1000001""", (at - rules.window_seconds, at))
 
@@ -137,7 +144,17 @@ class Store:
             result = summarize(observations(), at=at, rules=rules, ignored=[*known, *ignored])
         finally:
             rows.close()
+        if include_known and known_rows:
+            known_set = {(protocol, address) for protocol, address in known_rows}
+            for row in result.get("results") or []:
+                if row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid":
+                    contrib = row.get("contributor_addresses") or []
+                    row["known"] = any(("wifi", mac) in known_set for mac in contrib)
+                else:
+                    proto = row.get("protocol") or "wifi"
+                    row["known"] = (proto, row.get("address")) in known_set
         result["storage"] = self.status(at=at)
+        result["include_known"] = bool(include_known)
         return result
 
     def status(self, *, at=None):

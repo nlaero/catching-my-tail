@@ -27,3 +27,10 @@ Host-specific systemd / sudoers (use templates instead)
   Live /etc/systemd/system/cyt-*.service
   Live /etc/sudoers.d/cyt-ui
   Live /etc/kismet/kismet_site.conf
+
+Nate Mod runtime stores (not shipped)
+  home_alerts.json
+  tags.json
+  survey_cases.json
+  __pycache__/
+  *.pyc

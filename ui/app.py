@@ -9,6 +9,7 @@ import select
 import signal
 import sqlite3
 import subprocess
+import threading
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +20,12 @@ from zoneinfo import ZoneInfo
 from cyt_core.model import Rules, address as normalize_mac
 from cyt_core.store import Store
 
+from band_lookup import (
+    attach_band_detail,
+    attach_bands,
+    attach_bands_from_capture_logs,
+    attach_bands_from_recent_capture,
+)
 from history import attach_history, attach_lifetime_stats, list_sessions
 from oui import enrich_mac_fields, load_manuf, manuf_source
 from probe_history import HISTORY_DB, list_probe_devices, probes_for_addresses, sync_from_cyt
@@ -46,10 +53,24 @@ from gps_track import (
     TRACK_PATH,
     annotate_geo_alerts,
     clamp_geo_miles,
+    latest_fix_coords,
     miles_to_meters,
     poll_and_record_hardware,
     report_mobile_geotagged,
     track_status,
+)
+from survey import (
+    begin_scan as survey_begin_scan,
+    compare_case as survey_compare_case,
+    create_case as survey_create_case,
+    create_site as survey_create_site,
+    end_scan as survey_end_scan,
+    force_idle as survey_force_idle,
+    identifiers_for_sessions as survey_identifiers_for_sessions,
+    select_case as survey_select_case,
+    select_site as survey_select_site,
+    survey_public,
+    update_site_location as survey_update_site_location,
 )
 from wigle import (
     credential_status as wigle_credential_status,
@@ -66,10 +87,14 @@ from client_lan import (
     hostname_status,
     last_auto_join,
     last_auto_switch,
+    manual_mode_lock_status,
     maybe_auto_join,
     maybe_auto_switch_mode,
     normalize_hostname_settings,
     normalize_wifi_settings,
+    note_manual_mode_choice,
+    restore_manual_mode_lock,
+    set_manual_mode_lock_persister,
     start_client_wifi_poller,
     wifi_connect,
     wifi_disconnect,
@@ -85,6 +110,77 @@ from seen_range import (
     list_seen_in_range,
     parse_local_dt,
 )
+from home_alerts import (
+    default_store_path as home_alerts_store_path,
+    manual_refresh_status,
+    read_home_alerts,
+    refresh_home_alerts,
+    request_manual_refresh,
+    start_home_alert_worker,
+)
+from tags import (
+    add_tag,
+    alert_rows_for_tagged_sightings,
+    default_tags_path,
+    list_tags,
+    remove_tag,
+)
+
+# Live /api/overview: short TTL + single-flight so 5s polls don't stampede SQLite.
+# HOME polls every 5s — keep TTL above that so warm hits dominate.
+_OVERVIEW_TTL_SECONDS = 3.0
+_OVERVIEW_TTL_HOME_SECONDS = 12.0
+_overview_lock = threading.Lock()
+_overview_cache: dict[str, dict] = {}
+_probe_sync_lock = threading.Lock()
+_probe_sync_at = 0.0
+_probe_sync_result: dict | None = None
+_PROBE_SYNC_INTERVAL_SECONDS = 30.0
+_chrome_status_lock = threading.Lock()
+_chrome_status_at = 0.0
+_chrome_status_cache: dict | None = None
+_CHROME_STATUS_TTL_SECONDS = 5.0
+
+
+def clear_overview_cache() -> None:
+    with _overview_lock:
+        _overview_cache.clear()
+
+
+def overview_ttl_for_mode(mode: str | None) -> float:
+    return _OVERVIEW_TTL_HOME_SECONDS if (mode or "").upper() == "HOME" else _OVERVIEW_TTL_SECONDS
+
+
+def throttled_probe_sync() -> dict:
+    """Incremental probe sync — at most once per interval on the Live hot path."""
+    global _probe_sync_at, _probe_sync_result
+    now = time.time()
+    with _probe_sync_lock:
+        if _probe_sync_result is not None and (now - _probe_sync_at) < _PROBE_SYNC_INTERVAL_SECONDS:
+            return dict(_probe_sync_result)
+    result = sync_from_cyt(DB_PATH)
+    with _probe_sync_lock:
+        _probe_sync_at = time.time()
+        _probe_sync_result = dict(result)
+    return result
+
+
+def cached_chrome_status() -> dict:
+    """Briefly cache services/gps/wifi embedded in every overview payload."""
+    global _chrome_status_at, _chrome_status_cache
+    now = time.time()
+    with _chrome_status_lock:
+        if _chrome_status_cache is not None and (now - _chrome_status_at) < _CHROME_STATUS_TTL_SECONDS:
+            return dict(_chrome_status_cache)
+    payload = {
+        "services": service_status(),
+        "gps": gps_status(),
+        "wifi": capture_adapter_status(),
+    }
+    with _chrome_status_lock:
+        _chrome_status_at = time.time()
+        _chrome_status_cache = dict(payload)
+    return payload
 
 ROOT = Path(__file__).resolve().parent
 # Portable defaults: prefer env; otherwise CYT_HOME (parent of ui/) or ../ next to this tree.
@@ -92,6 +188,8 @@ CYT_HOME = Path(os.environ.get("CYT_HOME", str(ROOT.parent)))
 DB_PATH = Path(os.environ.get("CYT_DB", str(CYT_HOME / "cyt.sqlite3")))
 KISMET_LOG_DIR = Path(os.environ.get("KISMET_LOG_DIR", str(CYT_HOME / "kismet_logs")))
 INGEST_UNIT = Path(os.environ.get("CYT_INGEST_UNIT", "/etc/systemd/system/cyt-ingest.service"))
+HOME_ALERTS_PATH = Path(os.environ.get("CYT_HOME_ALERTS", str(home_alerts_store_path(CYT_HOME))))
+TAGS_PATH = Path(os.environ.get("CYT_TAGS", str(default_tags_path(CYT_HOME))))
 
 
 def maybe_run_retention(*, force: bool = False) -> dict:
@@ -158,7 +256,7 @@ PORT = PORTS[0]
 OBSERVER_DEFAULT = os.environ.get("CYT_OBSERVER", "cyt-pi")
 SERVICES = ("kismet-cyt", "cyt-ingest", "cyt-serve", "cyt-ui")
 SORT_OPTIONS = ("last_seen", "most_seen", "first_seen", "buckets")
-MODE_OPTIONS = ("MOBILE", "HOME", "TRAVEL")
+MODE_OPTIONS = ("MOBILE", "HOME", "TRAVEL", "SITE_SURVEY")
 DISPLAY_TZ = ZoneInfo("America/New_York")
 CLEAR_TRAVEL_PHRASE = "CLEAR TRAVEL"
 SHARED_LEGACY_SESSIONS = {"trip-001", "home", "mobile"}
@@ -167,6 +265,7 @@ SHARED_LEGACY_SESSIONS = {"trip-001", "home", "mobile"}
 MODES = {
     "MOBILE": {
         "label": "Mobile",
+        "tab": "MOBILE",
         "window_seconds": 1500,       # 25 min
         "bucket_seconds": 300,        # 5 min
         "min_buckets": 3,
@@ -186,6 +285,7 @@ MODES = {
     },
     "HOME": {
         "label": "Home",
+        "tab": "HOME",
         "window_seconds": 14400,      # 4 h
         "bucket_seconds": 900,        # 15 min
         "min_buckets": 4,
@@ -203,6 +303,7 @@ MODES = {
     },
     "TRAVEL": {
         "label": "Travel",
+        "tab": "TRAVEL",
         # Stationary nearby / room scan — not car-follow.
         "window_seconds": 2700,       # 45 min
         "bucket_seconds": 120,        # 2 min
@@ -220,8 +321,26 @@ MODES = {
             "Baseline the room, then Clear trip data when you leave."
         ),
     },
+    "SITE_SURVEY": {
+        "label": "Site Survey",
+        "tab": "SURVEY",
+        "window_seconds": 86400,      # full day ceiling; live view is session-scoped
+        "bucket_seconds": 300,
+        "min_buckets": 2,
+        "min_span_seconds": 120,
+        "ssid_recurrence": True,
+        "sort": "last_seen",
+        "show_baseline": False,
+        "show_clear_trip": False,
+        "history": False,
+        "blurb": (
+            "SITE SURVEY: no capture until you create/select a Case and Site, then Start scanning. "
+            "Sites live under cases. Each Start→Stop is one site run (devices + probe/requested SSIDs). "
+            "GPS tags the site when a hardware fix is available; otherwise enter an optional address. "
+            "Stop scanning ends the run. Compare identifying factors across sites in the case."
+        ),
+    },
 }
-
 # Placeholder analysis defaults until a mode is chosen (mode itself starts unset).
 DEFAULT_SETTINGS = {
     "mode": None,
@@ -235,9 +354,9 @@ DEFAULT_SETTINGS = {
     "sort": "last_seen",
     # MOBILE: prefer devices seen at ≥2 places this many miles apart (hardware GPS only).
     "mobile_geo_separation_miles": DEFAULT_GEO_MILES,
-    # Recent activity list display only — does NOT change alert determination.
-    "recent_hours": 4,
-    "recent_minutes": 0,
+    # Live Activity list display only — does NOT change alert determination.
+    "recent_hours": 0,
+    "recent_minutes": 1,
     # Joinable (wlan0) Wi‑Fi: SSID → mode map + auto-switch. Never touches capture iface.
     "client_wifi": {
         "iface": None,
@@ -253,9 +372,10 @@ DEFAULT_SETTINGS = {
 }
 
 DATA_HELP = (
-    "Collection does not start on a fresh boot until you pick HOME, MOBILE, or TRAVEL. "
+    "Collection does not start on a fresh boot until you pick HOME, MOBILE, TRAVEL, or SITE_SURVEY. "
     "If a mode is already saved in settings.json, cyt-ui resumes that mode on start "
-    "(starts kismet-cyt + cyt-ingest with the matching session). "
+    "(HOME/MOBILE/TRAVEL start kismet-cyt + cyt-ingest; SITE_SURVEY only resumes if a site run "
+    "was left scanning). "
     f"Observations live in {DB_PATH} and persist across days and reboots. "
     f"Automatic retention: devices (and their rows) last seen more than {RETENTION_DAYS} days "
     "(~6 months) are purged from the CYT store, probe history, GPS track file, and aged "
@@ -265,11 +385,13 @@ DATA_HELP = (
     "not by GPS location (Kismet ingest does not attach positions). "
     "Displayed obs/bucket/first-seen totals are lifetime from the store (until purge/Clear); "
     "alert membership still uses the mode window only. "
-    "In every mode, non-ignored identifiers can alert; rows also flag prior sightings "
+    "In HOME/MOBILE/TRAVEL, non-ignored identifiers can alert; rows also flag prior sightings "
     "(“also seen N days ago / prior session”). "
+    "SITE_SURVEY captures devices + probe SSIDs per site run under a Case; compare shared "
+    "identifiers across sites. "
     "Wherever the UI says SSID, it means directed probe / requested SSIDs — never AP beacons alone. "
-    "Recent activity Hours/Minutes in Settings only change that list’s display lookback. "
-    "Modes retarget cyt-ingest --session (home / mobile / travel-…). "
+    "Live Activity Hours/Minutes in Settings only change that list’s display lookback. "
+    "Modes retarget cyt-ingest --session (home / mobile / travel-… / survey-…). "
     "TRAVEL is a disposable stay: use Clear trip data to wipe that travel session’s CYT rows and "
     "related Kismet logs without erasing home/mobile history when sessions are isolated. "
     "The known/ignore list is durable unless you remove entries."
@@ -277,8 +399,9 @@ DATA_HELP = (
 
 SESSION_HELP = (
     "cyt-ui and cyt-serve start on boot so the LAN UI is reachable. kismet-cyt and cyt-ingest "
-    "are not enabled for multi-user boot — they start when a mode is selected or resumed. "
-    "Switching modes updates cyt-ingest’s --session (home, mobile, or travel-YYYYMMDD-HHMM)."
+    "are not enabled for multi-user boot — they start when a mode is selected or resumed "
+    "(SITE_SURVEY starts them only after Start scanning). "
+    "Switching modes updates cyt-ingest’s --session (home, mobile, travel-…, or survey-…)."
 )
 
 
@@ -296,7 +419,7 @@ def save_json(path: Path, data) -> None:
 
 
 def clamp_recent_hm(hours, minutes) -> tuple[int, int]:
-    """Display-only Recent lookback; independent of alert window_seconds."""
+    """Display-only Live Activity lookback; independent of alert window_seconds."""
     h = int(hours)
     m = int(minutes)
     if h < 0 or m < 0:
@@ -305,16 +428,90 @@ def clamp_recent_hm(hours, minutes) -> tuple[int, int]:
         raise ValueError("recent minutes must be 0–59")
     total = h * 3600 + m * 60
     if total < 60:
-        raise ValueError("Recent display lookback must be at least 1 minute")
+        raise ValueError("Live Activity lookback must be at least 1 minute")
     if total > 7 * 86400:
-        raise ValueError("Recent display lookback must be at most 7 days")
+        raise ValueError("Live Activity lookback must be at most 7 days")
     return h, m
 
 
 def recent_display_seconds(cfg: dict | None = None) -> float:
     cfg = cfg or settings()
-    h, m = clamp_recent_hm(cfg.get("recent_hours", 4), cfg.get("recent_minutes", 0))
+    h, m = clamp_recent_hm(cfg.get("recent_hours", 0), cfg.get("recent_minutes", 1))
     return float(h * 3600 + m * 60)
+
+
+# Live Activity hold window: hide brief drive-bys until this many obs in the lookback.
+# Does not affect DB ingest, HOME digests, mode alerts, or Regularly Seen.
+LIVE_ACTIVITY_MIN_OBS = 3
+
+
+def presence_rules(window_seconds: float, *, ssid_recurrence: bool = True) -> Rules:
+    """Soft Rules for Live Activity presence — not mode alert recurrence thresholds.
+
+    Short buckets so a 1-minute lookback can still form ≥2 bins; tiny min_span so
+    any on-air device appears. Alerts / HOME digests keep their own rules.
+    """
+    window = max(60.0, float(window_seconds))
+    bucket = min(30.0, max(10.0, window / 4.0))
+    return Rules(
+        window_seconds=window,
+        bucket_seconds=bucket,
+        min_buckets=2,
+        min_span_seconds=1.0,
+        ssid_recurrence=bool(ssid_recurrence),
+    )
+
+
+def build_presence_lists(
+    *,
+    at: float,
+    recent_secs: float,
+    ssid_recurrence: bool,
+    ssid_block: set[str],
+    sort: str,
+    limit: int = 120,
+    min_observations: int = LIVE_ACTIVITY_MIN_OBS,
+) -> tuple[list[dict], list[dict], dict, list[dict]]:
+    """Live Activity rows (MACs + probe SSIDs) with soft presence Rules.
+
+    Known/ignore-list MACs stay excluded (same as alert ``store.report``). Soft
+    Rules only — not mode alert thresholds — so non-ignored on-air devices still
+    appear in a short lookback. Ignored probe SSIDs are dropped via ``ssid_block``.
+
+    Display lists omit rows with fewer than ``min_observations`` in the hold window
+    (drive-by cut). Full presence rows (still ignore-filtered) are returned for Tags.
+    """
+    rules = presence_rules(recent_secs, ssid_recurrence=ssid_recurrence)
+    with open_store() as store:
+        # include_known=False (default): Ignore list must hide from Live Activity /
+        # Lingerers / tag sightings derived from these rows.
+        presence = store.report(at=at, rules=rules, include_known=False)
+    rows = [
+        enrich_row(r)
+        for r in filter_results(presence.get("results") or [], ssid_block)
+    ]
+    attach_probe_history(rows)
+    for row in rows:
+        row["window_observations"] = row.get("observations")
+        row["window_time_buckets"] = row.get("time_buckets")
+        row["history"] = None
+        row["known"] = False
+        row["ignored"] = False
+    # Tags can still match 1–2 obs sightings; Live Activity / Lingerers need ≥min.
+    tag_rows = list(rows)
+    floor = max(1, int(min_observations))
+    display_rows = [
+        r for r in rows if int(r.get("observations") or r.get("window_observations") or 0) >= floor
+    ]
+    recent_rows = sort_rows(display_rows, sort)[:limit]
+    probes = probe_rows(recent_rows, limit, sort)
+    attach_probe_history(probes)
+    for row in probes:
+        row["window_observations"] = row.get("observations")
+        row["window_time_buckets"] = row.get("time_buckets")
+        row["known"] = False
+        row["ignored"] = False
+    return recent_rows, probes, presence, tag_rows
 
 
 def settings() -> dict:
@@ -331,9 +528,9 @@ def settings() -> dict:
     except ValueError:
         data["mobile_geo_separation_miles"] = DEFAULT_GEO_MILES
     try:
-        h, m = clamp_recent_hm(data.get("recent_hours", 4), data.get("recent_minutes", 0))
+        h, m = clamp_recent_hm(data.get("recent_hours", 0), data.get("recent_minutes", 1))
     except ValueError:
-        h, m = 4, 0
+        h, m = 0, 1
     data["recent_hours"] = h
     data["recent_minutes"] = m
     data["recent_window_seconds"] = float(h * 3600 + m * 60)
@@ -364,9 +561,11 @@ def mode_public(mode_id: str | None = None) -> dict | None:
     if mid not in MODES:
         return None
     preset = MODES[mid]
+    survey = survey_public() if mid == "SITE_SURVEY" else None
     return {
         "id": mid,
         "label": preset["label"],
+        "tab": preset.get("tab") or mid,
         "blurb": preset["blurb"],
         "show_baseline": preset["show_baseline"],
         "show_clear_trip": preset.get("show_clear_trip", False),
@@ -375,6 +574,7 @@ def mode_public(mode_id: str | None = None) -> dict | None:
         "ingest_session": cfg.get("ingest_session"),
         "clear_confirm_phrase": CLEAR_TRAVEL_PHRASE if mid == "TRAVEL" else None,
         "mobile_geo_separation_miles": cfg.get("mobile_geo_separation_miles", DEFAULT_GEO_MILES),
+        "survey": survey,
         "preset": {
             "window_seconds": preset["window_seconds"],
             "bucket_seconds": preset["bucket_seconds"],
@@ -424,16 +624,39 @@ def start_collection(session: str | None = None) -> dict:
 def boot_collection_policy() -> dict:
     """Resume saved mode, or keep capture off until the user picks one."""
     cfg = settings()
-    if cfg.get("mode") in MODE_OPTIONS:
-        session = cfg.get("ingest_session")
-        if not session:
-            session = {"HOME": "home", "MOBILE": "mobile", "TRAVEL": cfg.get("travel_session") or _new_travel_session_id()}[cfg["mode"]]
+    mode = cfg.get("mode")
+    if mode == "SITE_SURVEY":
+        survey = survey_public()
+        if survey.get("scanning") and survey.get("active_run"):
+            session = survey["active_run"]["session"]
             cfg["ingest_session"] = session
             save_json(SETTINGS_PATH, cfg)
-        print(f"Resuming mode {cfg['mode']} (session={session})", flush=True)
+            print(f"Resuming SITE_SURVEY scan (session={session})", flush=True)
+            started = start_collection(session)
+            return {
+                "action": "resume_survey_scan",
+                "mode": mode,
+                "session": session,
+                "survey": survey,
+                "services": started,
+            }
+        print("SITE_SURVEY selected — capture left stopped until Start scanning", flush=True)
+        stopped = stop_collection()
+        return {"action": "wait_for_survey_scan", "mode": mode, "survey": survey, "services": stopped}
+    if mode in MODE_OPTIONS:
+        session = cfg.get("ingest_session")
+        if not session:
+            session = {
+                "HOME": "home",
+                "MOBILE": "mobile",
+                "TRAVEL": cfg.get("travel_session") or _new_travel_session_id(),
+            }[mode]
+            cfg["ingest_session"] = session
+            save_json(SETTINGS_PATH, cfg)
+        print(f"Resuming mode {mode} (session={session})", flush=True)
         started = start_collection(session)
-        return {"action": "resume", "mode": cfg["mode"], "session": session, "services": started}
-    print("No mode selected — capture left stopped until HOME/MOBILE/TRAVEL is chosen", flush=True)
+        return {"action": "resume", "mode": mode, "session": session, "services": started}
+    print("No mode selected — capture left stopped until HOME/MOBILE/TRAVEL/SITE_SURVEY is chosen", flush=True)
     stopped = stop_collection()
     return {"action": "wait_for_mode", "mode": None, "services": stopped}
 
@@ -502,15 +725,47 @@ def set_ingest_session(session: str) -> dict:
     return info
 
 
-def apply_mode(mode_id: str) -> dict:
+def apply_mode(mode_id: str, *, manual: bool = False) -> dict:
     mid = str(mode_id).upper()
     if mid not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODE_OPTIONS)}")
     preset = MODES[mid]
     current = settings()
+    previous = current.get("mode")
+
+    # Leaving SITE_SURVEY while a run is active ends that run and stops capture.
+    if previous == "SITE_SURVEY" and mid != "SITE_SURVEY":
+        survey_force_idle()
+        stop_collection()
+
     current["mode"] = mid
     for key in ("window_seconds", "bucket_seconds", "min_buckets", "min_span_seconds", "ssid_recurrence", "sort"):
         current[key] = preset[key]
+
+    if mid == "SITE_SURVEY":
+        survey = survey_public()
+        if survey.get("scanning") and survey.get("active_run"):
+            current["ingest_session"] = survey["active_run"]["session"]
+            save_json(SETTINGS_PATH, current)
+            clear_overview_cache()
+            if manual:
+                note_manual_mode_choice(mid)
+            collection = start_collection(current["ingest_session"])
+            current["ingest_retarget"] = collection.get("ingest_retarget")
+            current["collection"] = collection
+            current["survey"] = survey
+        else:
+            # Mode selected, but no scan until Case+Site + Start scanning.
+            current["ingest_session"] = current.get("ingest_session") or "survey-idle"
+            save_json(SETTINGS_PATH, current)
+            clear_overview_cache()
+            if manual:
+                note_manual_mode_choice(mid)
+            collection = stop_collection()
+            current["collection"] = collection
+            current["survey"] = survey_public()
+        current["mode_selected"] = True
+        return current
 
     if mid == "TRAVEL":
         if not current.get("travel_session"):
@@ -528,12 +783,70 @@ def apply_mode(mode_id: str) -> dict:
         min_span_seconds=current["min_span_seconds"],
         ssid_recurrence=current["ssid_recurrence"],
     )
+    # Persist + bust Live cache before collection restart so UI sees the new mode immediately.
     save_json(SETTINGS_PATH, current)
+    clear_overview_cache()
+    if manual:
+        note_manual_mode_choice(mid)
     collection = start_collection(current["ingest_session"])
     current["ingest_retarget"] = collection.get("ingest_retarget")
     current["collection"] = collection
     current["mode_selected"] = True
     return current
+
+
+def _gps_for_survey() -> dict:
+    fix = latest_fix_coords(max_age=180.0)
+    if fix:
+        return {"available": True, "lat": fix["lat"], "lon": fix["lon"], "age_seconds": fix.get("age_seconds"), "source": "hardware"}
+    return {"available": False, "lat": None, "lon": None, "source": None, "note": "No recent hardware GPS fix — enter an optional address"}
+
+
+def start_survey_scan(payload: dict | None = None) -> dict:
+    payload = payload or {}
+    cfg = settings()
+    if cfg.get("mode") != "SITE_SURVEY":
+        raise ValueError("switch to SITE_SURVEY mode before scanning")
+    address = payload.get("address")
+    address = None if address is None else str(address)
+    fix = latest_fix_coords(max_age=180.0)
+    lat = fix["lat"] if fix else None
+    lon = fix["lon"] if fix else None
+    # Allow explicit coords override (rare); otherwise hardware or none.
+    if payload.get("lat") is not None and payload.get("lon") is not None:
+        lat = float(payload["lat"])
+        lon = float(payload["lon"])
+    state = survey_begin_scan(
+        case_id=payload.get("case_id"),
+        site_id=payload.get("site_id"),
+        address=address,
+        lat=lat,
+        lon=lon,
+    )
+    session = state["started"]["session"]
+    cfg = settings()
+    cfg["mode"] = "SITE_SURVEY"
+    cfg["ingest_session"] = session
+    for key in ("window_seconds", "bucket_seconds", "min_buckets", "min_span_seconds", "ssid_recurrence", "sort"):
+        cfg[key] = MODES["SITE_SURVEY"][key]
+    save_json(SETTINGS_PATH, cfg)
+    collection = start_collection(session)
+    state["collection"] = collection
+    state["gps"] = _gps_for_survey()
+    state["settings"] = cfg
+    return state
+
+
+def stop_survey_scan() -> dict:
+    state = survey_end_scan()
+    collection = stop_collection()
+    state["collection"] = collection
+    cfg = settings()
+    if cfg.get("mode") == "SITE_SURVEY":
+        cfg["ingest_session"] = "survey-idle"
+        save_json(SETTINGS_PATH, cfg)
+    state["settings_mode"] = cfg.get("mode")
+    return state
 
 
 def session_observation_count(session: str) -> int:
@@ -776,8 +1089,28 @@ def ignore_current_alerts(*, include_ssids: bool = True) -> dict:
     """Ignore only identifiers currently in Alerts (state ≠ observed) in the mode window."""
     cfg = settings()
     mode = (cfg.get("mode") or "none").lower()
-    report = _current_window_report()
-    rows = [r for r in (report.get("results") or []) if r.get("state") != "observed"]
+    if (cfg.get("mode") or "") == "HOME":
+        rows = list(read_home_alerts(HOME_ALERTS_PATH).get("alerts") or [])
+        # Include any tagged hits currently visible in Recent so Ignore stays useful.
+        try:
+            recent_secs = float(cfg.get("recent_window_seconds") or recent_display_seconds(cfg))
+            recent_rows, probes, _presence, tag_rows = build_presence_lists(
+                at=time.time(),
+                recent_secs=recent_secs,
+                ssid_recurrence=bool(cfg["ssid_recurrence"]),
+                ssid_block=set(ignored_ssids()),
+                sort=str(cfg.get("sort") or "last_seen"),
+            )
+            rows = merge_alert_rows(
+                alert_rows_for_tagged_sightings(tag_rows or (recent_rows + probes), TAGS_PATH),
+                rows,
+                limit=200,
+            )
+        except (ValueError, sqlite3.Error, OSError):
+            pass
+    else:
+        report = _current_window_report()
+        rows = [r for r in (report.get("results") or []) if r.get("state") != "observed"]
     return _ignore_from_report_rows(
         rows,
         include_ssids=include_ssids,
@@ -795,6 +1128,56 @@ def ignored_ssids() -> list[str]:
     if not isinstance(raw, list):
         return []
     return sorted({str(s) for s in raw if str(s).strip()})
+
+
+def ignored_mac_set() -> set[str]:
+    with open_store() as store:
+        known = store.known("list")
+    return {(k.get("address") or "").upper() for k in known if k.get("address")}
+
+
+def _alert_ident_key(row: dict) -> str:
+    is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid" or row.get("kind") == "ssid"
+    if is_ssid:
+        return f"ssid:{(row.get('ssid') or row.get('address') or '').strip()}"
+    return f"mac:{(row.get('address') or '').upper()}"
+
+
+def merge_alert_rows(*groups: list[dict], limit: int = 100) -> list[dict]:
+    """Dedupe alerts by identity; tagged hits win over background HOME rows."""
+    by_key: dict[str, dict] = {}
+    order = {"tagged": 0, "home_recurring": 1}
+    for group in groups:
+        for row in group or []:
+            key = _alert_ident_key(row)
+            if not key.endswith(":"):
+                prev = by_key.get(key)
+                if prev is None:
+                    by_key[key] = row
+                    continue
+                prev_rank = order.get(str(prev.get("state") or ""), 9)
+                new_rank = order.get(str(row.get("state") or ""), 9)
+                if new_rank <= prev_rank:
+                    by_key[key] = row
+    rows = list(by_key.values())
+    rows.sort(key=lambda r: (-(r.get("last_seen") or 0), r.get("label") or r.get("address") or ""))
+    return rows[:limit]
+
+
+def drop_ignored_alert_rows(rows: list[dict], *, ignored_macs: set[str], ssid_block: set[str]) -> list[dict]:
+    kept = []
+    for row in rows:
+        is_ssid = row.get("match_kind") == "directed_ssid" or row.get("protocol") == "wifi_ssid" or row.get("kind") == "ssid"
+        if is_ssid:
+            name = (row.get("ssid") or row.get("address") or "").strip()
+            if name in ssid_block:
+                continue
+        else:
+            addr = (row.get("address") or "").upper()
+            if addr in ignored_macs:
+                continue
+        kept.append(row)
+    return kept
 
 
 def service_status() -> dict:
@@ -843,18 +1226,27 @@ def _gpsd_installed() -> bool:
 
 def _serial_gps_candidates() -> list[str]:
     found: list[str] = []
-    for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
-        found.extend(str(p) for p in sorted(Path("/dev").glob(Path(pattern).name)))
     by_id = Path("/dev/serial/by-id")
     if by_id.is_dir():
         found.extend(str(p) for p in sorted(by_id.iterdir()) if p.is_symlink() or p.exists())
-    # Dedupe while preserving order
+    for pattern in ("/dev/ttyUSB*", "/dev/ttyACM*"):
+        found.extend(str(p) for p in sorted(Path("/dev").glob(Path(pattern).name)))
+    # Prefer by-id; drop tty nodes already represented by a by-id symlink.
+    seen_real: set[str] = set()
     seen: set[str] = set()
     out: list[str] = []
     for item in found:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
+        if item in seen:
+            continue
+        try:
+            real = str(Path(item).resolve())
+        except OSError:
+            real = item
+        if real in seen_real:
+            continue
+        seen.add(item)
+        seen_real.add(real)
+        out.append(item)
     return out
 
 
@@ -1140,6 +1532,8 @@ def summarize_recent(results: list, limit: int = 40, sort: str = "last_seen") ->
                 "vendor_known": row.get("vendor_known"),
                 "locally_administered": row.get("locally_administered"),
                 "history": row.get("history"),
+                "known": bool(row.get("known")),
+                "ignored": bool(row.get("ignored") or row.get("known")),
             }
         )
     return summary
@@ -1191,6 +1585,9 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/":
                 body = (STATIC / "index.html").read_bytes()
                 return self._send(200, body, "text/html")
+            if url.path == "/survey":
+                body = (STATIC / "survey.html").read_bytes()
+                return self._send(200, body, "text/html")
             if url.path == "/probe-history":
                 body = (STATIC / "probe-history.html").read_bytes()
                 return self._send(200, body, "text/html")
@@ -1205,6 +1602,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, body, "text/html")
             if url.path == "/ignore":
                 body = (STATIC / "ignore.html").read_bytes()
+                return self._send(200, body, "text/html")
+            if url.path == "/tags":
+                body = (STATIC / "tags.html").read_bytes()
                 return self._send(200, body, "text/html")
             if url.path == "/regular":
                 body = (STATIC / "regular.html").read_bytes()
@@ -1223,6 +1623,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, (STATIC / "history.js").read_bytes(), "text/javascript")
             if url.path == "/seen.js":
                 return self._send(200, (STATIC / "seen.js").read_bytes(), "text/javascript")
+            if url.path == "/survey.js":
+                return self._send(200, (STATIC / "survey.js").read_bytes(), "text/javascript")
+            if url.path == "/tags.js":
+                return self._send(200, (STATIC / "tags.js").read_bytes(), "text/javascript")
             if url.path == "/calendar-ui.js":
                 return self._send(200, (STATIC / "calendar-ui.js").read_bytes(), "text/javascript")
             if url.path == "/map.js":
@@ -1243,6 +1647,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, (STATIC / "wifi-status.js").read_bytes(), "text/javascript")
             if url.path == "/app.js":
                 return self._send(200, (STATIC / "app.js").read_bytes(), "text/javascript")
+            if url.path == "/band.js":
+                return self._send(200, (STATIC / "band.js").read_bytes(), "text/javascript")
             if url.path == "/style.css":
                 return self._send(200, (STATIC / "style.css").read_bytes(), "text/css")
             if url.path == "/api/health":
@@ -1269,19 +1675,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, settings())
             if url.path == "/api/modes":
                 cfg = settings()
-                return self._json(
-                    200,
-                    {
-                        "modes": [mode_public(m) for m in MODE_OPTIONS],
-                        "selected": mode_public(),
-                        "mode_selected": bool(cfg.get("mode_selected")),
-                        "needs_mode": not bool(cfg.get("mode_selected")),
-                        "data_help": DATA_HELP,
-                        "session_help": SESSION_HELP,
-                        "sessions": list_sessions(DB_PATH),
-                        "cross_trip": "history_flag",
-                    },
-                )
+                query = parse_qs(url.query)
+                # Sessions list is a full-table scan — only when explicitly requested
+                # (help page). Menu/mode chrome must stay fast on every page.
+                want_sessions = str((query.get("include_sessions") or ["0"])[0]).lower() in {
+                    "1",
+                    "true",
+                    "yes",
+                }
+                payload = {
+                    "modes": [mode_public(m) for m in MODE_OPTIONS],
+                    "selected": mode_public(),
+                    "mode_selected": bool(cfg.get("mode_selected")),
+                    "needs_mode": not bool(cfg.get("mode_selected")),
+                    "data_help": DATA_HELP,
+                    "session_help": SESSION_HELP,
+                    "sessions": list_sessions(DB_PATH) if want_sessions else [],
+                    "cross_trip": "history_flag",
+                }
+                return self._json(200, payload)
             if url.path == "/api/services":
                 return self._json(200, service_status())
             if url.path == "/api/known":
@@ -1289,7 +1701,31 @@ class Handler(BaseHTTPRequestHandler):
                     known = store.known("list")
                 for entry in known:
                     entry.update(enrich_mac_fields(entry.get("address")))
-                return self._json(200, {"known": known, "ignored_ssids": ignored_ssids()})
+                    entry["kind"] = "mac"
+                attach_bands_from_capture_logs(known, DB_PATH, since=time.time() - 21 * 86400)
+                ssid_rows = [{"kind": "ssid", "key": name, "ssid": name} for name in ignored_ssids()]
+                attach_bands_from_capture_logs(ssid_rows, DB_PATH, since=time.time() - 21 * 86400)
+                return self._json(
+                    200,
+                    {
+                        "known": known,
+                        "ignored_ssids": [row["key"] for row in ssid_rows],
+                        "ignored_ssid_rows": ssid_rows,
+                    },
+                )
+            if url.path == "/api/tags":
+                tags = list_tags(TAGS_PATH)
+                for tag in tags:
+                    if tag.get("kind") == "mac" and tag.get("key"):
+                        tag.update({**enrich_mac_fields(tag.get("key")), "key": tag.get("key")})
+                attach_bands_from_capture_logs(tags, DB_PATH, since=time.time() - 21 * 86400)
+                return self._json(200, {"tags": tags, "count": len(tags), "path": str(TAGS_PATH)})
+            if url.path == "/api/home-alerts":
+                payload = read_home_alerts(HOME_ALERTS_PATH)
+                payload = dict(payload)
+                payload["refresh"] = manual_refresh_status()
+                attach_bands_from_capture_logs(payload.get("alerts") or [], DB_PATH, since=time.time() - 21 * 86400)
+                return self._json(200, payload)
             if url.path == "/api/overview":
                 maybe_run_retention()
                 query = parse_qs(url.query)
@@ -1298,114 +1734,370 @@ class Handler(BaseHTTPRequestHandler):
                 sort = (query.get("sort") or [cfg["sort"]])[0]
                 if sort not in SORT_OPTIONS:
                     sort = "last_seen"
-                ssid_block = set(ignored_ssids())
-                now = time.time()
-                probe_sync = sync_from_cyt(DB_PATH)
-                selected = mode_public(cfg.get("mode"))
-                mode_selected = selected is not None
-                is_mobile = mode_selected and selected.get("id") == "MOBILE"
-                geo_miles = float(cfg.get("mobile_geo_separation_miles", DEFAULT_GEO_MILES))
-                geo_meta = None
-                # Poll gpsd when present so MOBILE can accumulate a hardware track.
-                if is_mobile:
-                    poll_and_record_hardware()
-                with open_store() as store:
-                    if is_mobile:
-                        report, geo_meta = report_mobile_geotagged(
-                            store, at=now, rules=rules, miles=geo_miles
-                        )
+                # Single-flight + short TTL: Live polls every 5s; without this, concurrent
+                # overview builds stampede SQLite and Mode/lists stay blank for minutes.
+                # Include mode so a mode switch never serves another mode's cached payload.
+                mode_cache = f"{cfg.get('mode') or 'none'}:{int(bool(cfg.get('mode_selected')))}"
+                cache_key = f"overview:{mode_cache}:{sort}"
+                overview_ttl = overview_ttl_for_mode(cfg.get("mode"))
+                with _overview_lock:
+                    ent = _overview_cache.get(cache_key) or {}
+                    age = time.time() - float(ent.get("at") or 0)
+                    if ent.get("payload") is not None and age < overview_ttl:
+                        return self._json(200, ent["payload"])
+                    if ent.get("building") and ent.get("payload") is not None:
+                        return self._json(200, ent["payload"])
+                    if ent.get("building") and ent.get("payload") is None:
+                        wait_for_first = True
                     else:
-                        report = store.report(at=now, rules=rules)
-                results = [enrich_row(r) for r in filter_results(report.get("results") or [], ssid_block)]
-                results = annotate_geo_alerts(results, geo_meta=geo_meta, mobile=bool(is_mobile))
-                attach_probe_history(results)
-                # Display totals from full store; alert state stays window-scoped above.
-                attach_lifetime_stats(results, DB_PATH, bucket_seconds=float(rules.bucket_seconds))
-                window_start = now - float(rules.window_seconds)
-                # History flags in every mode; ignore/known lists remain the exclude path.
-                if mode_selected:
-                    attach_history(results, DB_PATH, window_start=window_start, now=now)
-                else:
-                    for row in results:
-                        row["history"] = None
-                use_geo_boost = bool(is_mobile and geo_meta and geo_meta.get("geo_weighting_active"))
-                alerts = sort_rows(
-                    [r for r in results if r.get("state") != "observed"],
-                    sort,
-                    geo_boost=use_geo_boost,
-                )[:100]
-                observed = [r for r in results if r.get("state") == "observed"]
-                probes = probe_rows(results, 80, sort) if mode_selected else []
-                attach_probe_history(probes)
-                attach_lifetime_stats(probes, DB_PATH, bucket_seconds=float(rules.bucket_seconds))
-                history_hits = sum(1 for r in results if r.get("history"))
-
-                # Recent list is display-only lookback — does not change alert determination.
-                recent_secs = float(cfg.get("recent_window_seconds") or recent_display_seconds(cfg))
-                if mode_selected and abs(recent_secs - float(rules.window_seconds)) >= 0.5:
-                    recent_rules = Rules(
-                        window_seconds=recent_secs,
-                        bucket_seconds=float(cfg["bucket_seconds"]),
-                        min_buckets=int(cfg["min_buckets"]),
-                        min_span_seconds=float(cfg["min_span_seconds"]),
-                        ssid_recurrence=bool(cfg["ssid_recurrence"]),
-                    )
-                    with open_store() as store:
-                        recent_report = store.report(at=now, rules=recent_rules)
-                    recent_rows = [
-                        enrich_row(r) for r in filter_results(recent_report.get("results") or [], ssid_block)
-                    ]
-                    attach_probe_history(recent_rows)
-                    attach_lifetime_stats(
-                        recent_rows, DB_PATH, bucket_seconds=float(recent_rules.bucket_seconds)
-                    )
-                    attach_history(
-                        recent_rows, DB_PATH, window_start=now - recent_secs, now=now
-                    )
-                else:
-                    recent_rows = results
-
-                sessions = list_sessions(DB_PATH)
-                return self._json(
-                    200,
-                    {
-                        "generated_at": now,
-                        "rules": report.get("rules"),
-                        "storage": report.get("storage"),
-                        "excluded": report.get("excluded"),
-                        "observed_identifiers": len(results),
-                        "alert_count": len(alerts),
-                        "probe_count": len(probes),
-                        "history_hits": history_hits,
+                        wait_for_first = False
+                        _overview_cache[cache_key] = {
+                            "at": float(ent.get("at") or 0),
+                            "payload": ent.get("payload"),
+                            "building": True,
+                        }
+                if wait_for_first:
+                    deadline = time.time() + 2.0
+                    while time.time() < deadline:
+                        time.sleep(0.05)
+                        with _overview_lock:
+                            ent = _overview_cache.get(cache_key) or {}
+                            if ent.get("payload") is not None:
+                                return self._json(200, ent["payload"])
+                    # First paint shell so Mode buttons render while the build finishes.
+                    shell = {
+                        "generated_at": time.time(),
                         "sort": sort,
                         "sort_options": list(SORT_OPTIONS),
-                        "alerts": alerts if mode_selected else [],
-                        "probes": probes if mode_selected else [],
-                        "recent": summarize_recent(recent_rows, 50, sort) if mode_selected else [],
-                        "recent_window_seconds": recent_secs,
-                        "recent_hours": cfg.get("recent_hours"),
-                        "recent_minutes": cfg.get("recent_minutes"),
-                        "observed_sample": summarize_recent(observed, 30, sort) if mode_selected else [],
+                        "alerts": [],
+                        "probes": [],
+                        "recent": [],
+                        "alert_count": 0,
+                        "probe_count": 0,
+                        "history_hits": 0,
+                        "observed_identifiers": 0,
+                        "storage": {},
                         "services": service_status(),
                         "gps": gps_status(),
                         "wifi": capture_adapter_status(),
-                        "mobile_geo": geo_meta,
                         "settings": {**cfg, "sort": sort},
-                        "mode": selected,
-                        "mode_selected": mode_selected,
-                        "needs_mode": not mode_selected,
+                        "mode": mode_public(cfg.get("mode")),
+                        "mode_selected": bool(cfg.get("mode")),
+                        "needs_mode": not bool(cfg.get("mode")),
+                        "survey": survey_public() if cfg.get("mode") == "SITE_SURVEY" else None,
+                        "survey_gate": False,
                         "modes": [mode_public(m) for m in MODE_OPTIONS],
                         "data_help": DATA_HELP,
                         "session_help": SESSION_HELP,
-                        "sessions": sessions,
-                        "cross_trip": "history_flag" if mode_selected else "waiting_for_mode",
-                        "clear_preview": travel_clear_preview() if mode_selected and selected.get("show_clear_trip") else None,
-                        "ignored_ssids": sorted(ssid_block),
-                        "manuf_source": manuf_source(),
-                        "probe_sync": probe_sync,
-                        "interpretation": report.get("interpretation"),
-                    },
+                        "sessions": [],
+                        "overview_cache": "shell",
+                    }
+                    return self._json(200, shell)
+                ssid_block = set(ignored_ssids())
+                now = time.time()
+                probe_sync = throttled_probe_sync()
+                selected = mode_public(cfg.get("mode"))
+                mode_selected = selected is not None
+                is_survey = mode_selected and selected.get("id") == "SITE_SURVEY"
+                survey = survey_public() if is_survey else None
+                survey_scanning = bool(is_survey and survey and survey.get("scanning"))
+                is_mobile = mode_selected and selected.get("id") == "MOBILE"
+                geo_miles = float(cfg.get("mobile_geo_separation_miles", DEFAULT_GEO_MILES))
+                geo_meta = None
+                # Poll gpsd when present so MOBILE / survey can accumulate a hardware track.
+                if is_mobile or is_survey:
+                    poll_and_record_hardware()
+
+                # SITE_SURVEY live lists are session-scoped; classic recurrence is for other modes.
+                if is_survey:
+                    report = {
+                        "rules": {
+                            "window_seconds": float(rules.window_seconds),
+                            "bucket_seconds": float(rules.bucket_seconds),
+                            "min_buckets": int(rules.min_buckets),
+                            "min_span_seconds": float(rules.min_span_seconds),
+                            "ssid_recurrence": bool(rules.ssid_recurrence),
+                        },
+                        "storage": {},
+                        "excluded": {},
+                        "interpretation": None,
+                    }
+                    with open_store() as store:
+                        # Still touch store for storage stats / health.
+                        try:
+                            report["storage"] = store.report(at=now, rules=rules).get("storage") or {}
+                        except Exception:  # noqa: BLE001
+                            report["storage"] = {}
+                    alerts = []
+                    probes = []
+                    recent_rows = []
+                    observed = []
+                    results = []
+                    history_hits = 0
+                    if survey_scanning and survey.get("active_run"):
+                        session = survey["active_run"]["session"]
+                        idents = survey_identifiers_for_sessions(DB_PATH, [session])
+                        for mac in idents.get("macs") or []:
+                            row = {
+                                "kind": "address",
+                                "match_kind": "address",
+                                "protocol": mac.get("protocol") or "wifi",
+                                "address": mac["key"],
+                                "label": mac["key"],
+                                "state": "observed",
+                                "observations": mac["observations"],
+                                "time_buckets": 1,
+                                "span_seconds": max(0, mac["last_seen"] - mac["first_seen"]),
+                                "first_seen": mac["first_seen"],
+                                "last_seen": mac["last_seen"],
+                                "directed_ssids": mac.get("ssids") or [],
+                                "all_probe_names": mac.get("ssids") or [],
+                                "all_probes": [],
+                            }
+                            row.update(enrich_mac_fields(mac["key"]))
+                            recent_rows.append(row)
+                            results.append(row)
+                        for ssid in idents.get("ssids") or []:
+                            if ssid["key"] in ssid_block:
+                                continue
+                            row = {
+                                "kind": "ssid",
+                                "match_kind": "directed_ssid",
+                                "protocol": "wifi_ssid",
+                                "address": ssid["key"],
+                                "ssid": ssid["key"],
+                                "label": ssid["key"],
+                                "state": "observed",
+                                "observations": ssid["observations"],
+                                "time_buckets": 1,
+                                "span_seconds": max(0, ssid["last_seen"] - ssid["first_seen"]),
+                                "first_seen": ssid["first_seen"],
+                                "last_seen": ssid["last_seen"],
+                                "contributor_addresses": ssid.get("addresses") or [],
+                                "directed_ssids": [ssid["key"]],
+                                "all_probe_names": [ssid["key"]],
+                                "all_probes": [],
+                            }
+                            probes.append(row)
+                            results.append(row)
+                        recent_rows = sort_rows(recent_rows, sort)[:80]
+                        probes = sort_rows(probes, sort)[:80]
+                        survey = {**survey, "capture": idents}
+                else:
+                    recent_secs = float(cfg.get("recent_window_seconds") or recent_display_seconds(cfg))
+                    mode_id = selected.get("id") if selected else None
+                    # HOME: skip heavy 4h store.report — alerts come from background store;
+                    # Recent/Probes use the cheap Recent lookback report only.
+                    if mode_selected and mode_id == "HOME":
+                        # Presence report for Live Activity (≥3 obs); alerts from digests.
+                        t_home = time.perf_counter()
+                        recent_rows, probes, presence, tag_rows = build_presence_lists(
+                            at=now,
+                            recent_secs=recent_secs,
+                            ssid_recurrence=bool(cfg["ssid_recurrence"]),
+                            ssid_block=ssid_block,
+                            sort=sort,
+                        )
+                        report = {
+                            "rules": {
+                                "window_seconds": float(rules.window_seconds),
+                                "bucket_seconds": float(rules.bucket_seconds),
+                                "min_buckets": int(rules.min_buckets),
+                                "min_span_seconds": float(rules.min_span_seconds),
+                                "ssid_recurrence": bool(rules.ssid_recurrence),
+                            },
+                            "storage": presence.get("storage") or {},
+                            "excluded": presence.get("excluded") or {},
+                            "interpretation": {
+                                "home_alerts": "background",
+                                "live_activity": "presence",
+                                "note": (
+                                    "HOME alerts are same-day multi-visit and multi-day/week patterns "
+                                    "from a background evaluator (not a live 4h poll). "
+                                    "Live Activity is a soft-rules presence list (≥3 obs in lookback; "
+                                    "known/ignored stay hidden)."
+                                ),
+                            },
+                        }
+                        home_payload = read_home_alerts(HOME_ALERTS_PATH)
+                        home_alerts = list(home_payload.get("alerts") or [])
+                        for row in home_alerts:
+                            if row.get("kind") != "ssid" and row.get("address"):
+                                row.update(enrich_mac_fields(row.get("address")))
+                        ignored_macs = ignored_mac_set()
+                        home_alerts = drop_ignored_alert_rows(
+                            home_alerts, ignored_macs=ignored_macs, ssid_block=ssid_block
+                        )
+                        tag_alerts = alert_rows_for_tagged_sightings(
+                            tag_rows or (recent_rows + probes), TAGS_PATH
+                        )
+                        for row in tag_alerts:
+                            if row.get("kind") != "ssid" and row.get("address"):
+                                row.update(enrich_mac_fields(row.get("address")))
+                        alerts = merge_alert_rows(tag_alerts, home_alerts, limit=100)
+                        results = list(recent_rows)
+                        observed = list(recent_rows)
+                        history_hits = 0
+                        geo_meta = None
+                        report["home_alerts_meta"] = {
+                            **(home_payload.get("meta") or {}),
+                            "evaluated_at": home_payload.get("evaluated_at"),
+                            "generated_at": home_payload.get("generated_at"),
+                            "overview_build_ms": round((time.perf_counter() - t_home) * 1000, 1),
+                        }
+                    else:
+                        with open_store() as store:
+                            if is_mobile:
+                                report, geo_meta = report_mobile_geotagged(
+                                    store, at=now, rules=rules, miles=geo_miles
+                                )
+                            else:
+                                report = store.report(at=now, rules=rules)
+                        results = [enrich_row(r) for r in filter_results(report.get("results") or [], ssid_block)]
+                        results = annotate_geo_alerts(results, geo_meta=geo_meta, mobile=bool(is_mobile))
+                        attach_probe_history(results)
+                        # Preserve period counts for Lingerers without lifetime/history DB scans
+                        # on the Live hot path (those were multi-second and stacked under polls).
+                        for row in results:
+                            row["window_observations"] = row.get("observations")
+                            row["window_time_buckets"] = row.get("time_buckets")
+                            row["history"] = None
+                        window_start = now - float(rules.window_seconds)
+                        if mode_selected:
+                            # History flags: keep, but only for alert rows (much smaller set).
+                            alert_candidates = [r for r in results if r.get("state") != "observed"]
+                            attach_history(alert_candidates, DB_PATH, window_start=window_start, now=now)
+                        use_geo_boost = bool(is_mobile and geo_meta and geo_meta.get("geo_weighting_active"))
+                        live_alerts = sort_rows(
+                            [r for r in results if r.get("state") != "observed"],
+                            sort,
+                            geo_boost=use_geo_boost,
+                        )[:100]
+                        observed = [r for r in results if r.get("state") == "observed"]
+                        history_hits = sum(1 for r in results if r.get("history"))
+
+                        # Live Activity: soft presence Rules, ignore-filtered, ≥3 obs in lookback.
+                        tag_rows: list[dict] = []
+                        if mode_selected:
+                            recent_rows, probes, presence, tag_rows = build_presence_lists(
+                                at=now,
+                                recent_secs=recent_secs,
+                                ssid_recurrence=bool(cfg["ssid_recurrence"]),
+                                ssid_block=ssid_block,
+                                sort=sort,
+                            )
+                            # Keep storage/status from the alert report; presence is display-only.
+                            if not report.get("storage") and presence.get("storage"):
+                                report["storage"] = presence.get("storage")
+                        else:
+                            recent_rows = results
+                            probes = []
+                            tag_rows = list(results)
+                        # Tagged hits: immediate alerts in ANY mode (includes 1–2 obs sightings).
+                        tag_alerts = alert_rows_for_tagged_sightings(
+                            tag_rows or (recent_rows + probes), TAGS_PATH
+                        )
+                        for row in tag_alerts:
+                            if row.get("kind") != "ssid" and row.get("address"):
+                                row.update(enrich_mac_fields(row.get("address")))
+                        alerts = merge_alert_rows(tag_alerts, live_alerts, limit=100)
+
+                if is_survey:
+                    recent_secs = float(cfg.get("recent_window_seconds") or recent_display_seconds(cfg))
+                    observed = recent_rows
+                    history_hits = 0
+
+                live_active = mode_selected and (not is_survey or survey_scanning)
+
+                # Prefer sessions derived from storage sources (already in report).
+                # Avoid full-table json_extract GROUP BY on every Live build.
+                sessions = []
+                seen_sess: set[str] = set()
+                for src in (report.get("storage") or {}).get("sources") or []:
+                    sess = src.get("session")
+                    if not sess or sess in seen_sess:
+                        continue
+                    seen_sess.add(sess)
+                    sessions.append(
+                        {
+                            "session": sess,
+                            "first_seen": None,
+                            "last_seen": src.get("last_packet_at") or src.get("checked_at"),
+                            "observations": src.get("inserted") or src.get("rows_read"),
+                        }
+                    )
+                sessions.sort(key=lambda s: float(s.get("last_seen") or 0), reverse=True)
+                if not sessions:
+                    sessions = list_sessions(DB_PATH)
+                chrome = cached_chrome_status()
+                overview_payload = {
+                    "generated_at": now,
+                    "rules": report.get("rules"),
+                    "storage": report.get("storage"),
+                    "excluded": report.get("excluded"),
+                    "observed_identifiers": len(results),
+                    "alert_count": len(alerts),
+                    "probe_count": len(probes),
+                    "history_hits": history_hits,
+                    "sort": sort,
+                    "sort_options": list(SORT_OPTIONS),
+                    "alerts": alerts if live_active and not is_survey else [],
+                    "probes": probes if live_active else [],
+                    "recent": (
+                        summarize_recent(recent_rows, 120, sort)
+                        if live_active
+                        else []
+                    ),
+                    "recent_window_seconds": recent_secs,
+                    "recent_hours": cfg.get("recent_hours"),
+                    "recent_minutes": cfg.get("recent_minutes"),
+                    "live_activity_min_observations": LIVE_ACTIVITY_MIN_OBS,
+                    "observed_sample": summarize_recent(observed, 30, sort) if live_active else [],
+                    "services": chrome.get("services"),
+                    "gps": chrome.get("gps"),
+                    "wifi": chrome.get("wifi"),
+                    "mobile_geo": geo_meta,
+                    "settings": {**cfg, "sort": sort},
+                    "mode": selected,
+                    "mode_selected": mode_selected,
+                    "needs_mode": not mode_selected,
+                    "survey": survey,
+                    "survey_gate": bool(is_survey and not survey_scanning),
+                    "modes": [mode_public(m) for m in MODE_OPTIONS],
+                    "data_help": DATA_HELP,
+                    "session_help": SESSION_HELP,
+                    "sessions": sessions,
+                    "cross_trip": (
+                        "survey_compare"
+                        if is_survey
+                        else ("history_flag" if mode_selected else "waiting_for_mode")
+                    ),
+                    "clear_preview": travel_clear_preview() if mode_selected and selected.get("show_clear_trip") else None,
+                    "ignored_ssids": sorted(ssid_block),
+                    "manuf_source": manuf_source(),
+                    "probe_sync": probe_sync,
+                    "interpretation": report.get("interpretation"),
+                    "home_alerts_meta": report.get("home_alerts_meta"),
+                    "tags_count": len(list_tags(TAGS_PATH)),
+                    "overview_cache": "built",
+                }
+                live_since = time.time() - max(3600.0, float(overview_payload.get("recent_window_seconds") or 60))
+                attach_bands_from_recent_capture(overview_payload.get("recent") or [], DB_PATH, since=live_since)
+                attach_bands_from_recent_capture(overview_payload.get("probes") or [], DB_PATH, since=live_since)
+                # Alerts are historical HOME digests — use observation packet refs, not the live capture window.
+                attach_bands(
+                    overview_payload.get("alerts") or [],
+                    DB_PATH,
+                    since=time.time() - 21 * 86400,
                 )
+                attach_bands_from_recent_capture(overview_payload.get("observed_sample") or [], DB_PATH, since=live_since)
+                with _overview_lock:
+                    _overview_cache[cache_key] = {
+                        "at": time.time(),
+                        "payload": overview_payload,
+                        "building": False,
+                    }
+                return self._json(200, overview_payload)
             if url.path == "/api/regular":
                 query = parse_qs(url.query)
                 include_ignored = (query.get("include_ignored") or ["0"])[0].lower() in {
@@ -1413,16 +2105,33 @@ class Handler(BaseHTTPRequestHandler):
                 }
                 with open_store() as store:
                     known = store.known("list")
-                payload = list_regular_devices(
-                    DB_PATH,
-                    known=known,
-                    ignored_ssids=ignored_ssids(),
-                    include_emerging=True,
-                    include_ignored=include_ignored,
-                )
+                payload = None
+                last_lock = None
+                for _attempt in range(5):
+                    try:
+                        payload = list_regular_devices(
+                            DB_PATH,
+                            known=known,
+                            ignored_ssids=ignored_ssids(),
+                            include_emerging=True,
+                            include_ignored=include_ignored,
+                        )
+                        break
+                    except sqlite3.OperationalError as exc:
+                        last_lock = exc
+                        if "locked" not in str(exc).lower():
+                            raise
+                        time.sleep(0.4)
+                if payload is None:
+                    raise last_lock or RuntimeError("regular list unavailable")
                 for row in payload.get("regular", []) + payload.get("emerging", []):
                     if row.get("kind") == "mac" and row.get("address"):
                         row.update(enrich_mac_fields(row.get("address")))
+                attach_bands_from_capture_logs(
+                    (payload.get("regular") or []) + (payload.get("emerging") or []),
+                    DB_PATH,
+                    since=time.time() - 21 * 86400,
+                )
                 return self._json(200, payload)
             if url.path == "/api/regular/device":
                 query = parse_qs(url.query)
@@ -1441,6 +2150,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if detail.get("kind") == "mac" and detail.get("address"):
                     detail.update(enrich_mac_fields(detail.get("address")))
+                attach_bands_from_capture_logs([detail], DB_PATH, since=time.time() - 21 * 86400)
                 return self._json(200, detail)
             if url.path == "/api/regular/day":
                 query = parse_qs(url.query)
@@ -1457,6 +2167,8 @@ class Handler(BaseHTTPRequestHandler):
                 devices = list_probe_devices(known=known)
                 for device in devices:
                     device.update(enrich_mac_fields(device.get("address")))
+                    device["kind"] = "mac"
+                attach_bands_from_capture_logs(devices, DB_PATH, since=time.time() - 21 * 86400)
                 return self._json(
                     200,
                     {
@@ -1588,6 +2300,11 @@ class Handler(BaseHTTPRequestHandler):
                 for row in payload.get("results") or []:
                     if row.get("kind") == "mac":
                         row.update(enrich_mac_fields(row.get("key")))
+                attach_bands_from_capture_logs(
+                    payload.get("results") or [],
+                    DB_PATH,
+                    since=float(start_ts),
+                )
                 return self._json(200, payload)
             if url.path == "/api/wigle/progress":
                 return self._json(200, wigle_search_progress())
@@ -1664,11 +2381,43 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 # missing_credentials stays HTTP 200 so the map UI can render the setup message
                 return self._json(200, result)
+            if url.path == "/api/survey":
+                return self._json(
+                    200,
+                    {
+                        **survey_public(),
+                        "mode": settings().get("mode"),
+                        "gps": _gps_for_survey(),
+                    },
+                )
+            if url.path == "/api/survey/compare":
+                query = parse_qs(url.query)
+                case_id = (query.get("case_id") or [None])[0]
+                payload = survey_compare_case(DB_PATH, case_id)
+                attach_bands_from_capture_logs(
+                    (payload.get("shared") or []) + (payload.get("unique") or []),
+                    DB_PATH,
+                    since=time.time() - 21 * 86400,
+                )
+                return self._json(200, payload)
             if url.path == "/api/travel/clear-preview":
                 return self._json(200, travel_clear_preview())
             self._json(404, {"error": "not found"})
+        except (BrokenPipeError, ConnectionResetError):
+            with _overview_lock:
+                for key, ent in list(_overview_cache.items()):
+                    if ent.get("building"):
+                        _overview_cache[key] = {**ent, "building": False}
+            return
         except (ValueError, sqlite3.Error, OSError, json.JSONDecodeError, PermissionError, RuntimeError) as exc:
-            self._json(400, {"error": str(exc), "error_kind": "error", "ok": False, "message": str(exc)})
+            with _overview_lock:
+                for key, ent in list(_overview_cache.items()):
+                    if ent.get("building"):
+                        _overview_cache[key] = {**ent, "building": False}
+            try:
+                self._json(400, {"error": str(exc), "error_kind": "error", "ok": False, "message": str(exc)})
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     def do_POST(self):
         url = urlsplit(self.path)
@@ -1677,8 +2426,15 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/settings":
                 # Mode switch applies full preset (takes precedence).
                 if "mode" in payload and payload.get("mode") is not None:
-                    current = apply_mode(payload["mode"])
-                    return self._json(200, {**current, "mode_info": mode_public(current["mode"])})
+                    current = apply_mode(payload["mode"], manual=True)
+                    return self._json(
+                        200,
+                        {
+                            **current,
+                            "mode_info": mode_public(current["mode"]),
+                            "manual_lock": manual_mode_lock_status(),
+                        },
+                    )
 
                 current = settings()
                 for key in ("window_seconds", "bucket_seconds", "min_span_seconds"):
@@ -1694,8 +2450,8 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 if "recent_hours" in payload or "recent_minutes" in payload:
                     h, m = clamp_recent_hm(
-                        payload.get("recent_hours", current.get("recent_hours", 4)),
-                        payload.get("recent_minutes", current.get("recent_minutes", 0)),
+                        payload.get("recent_hours", current.get("recent_hours", 0)),
+                        payload.get("recent_minutes", current.get("recent_minutes", 1)),
                     )
                     current["recent_hours"] = h
                     current["recent_minutes"] = m
@@ -1729,6 +2485,7 @@ class Handler(BaseHTTPRequestHandler):
                 # Drop derived field from disk (recomputed on load).
                 to_save = {k: v for k, v in current.items() if k != "recent_window_seconds"}
                 save_json(SETTINGS_PATH, to_save)
+                clear_overview_cache()
                 result = settings()
                 if hostname_changed:
                     result["hostname_apply"] = ensure_hostname_from_settings(result)
@@ -1797,8 +2554,71 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, result)
 
             if url.path == "/api/mode":
-                current = apply_mode(payload.get("mode"))
-                return self._json(200, {**current, "mode_info": mode_public(current["mode"])})
+                current = apply_mode(payload.get("mode"), manual=True)
+                return self._json(
+                    200,
+                    {
+                        **current,
+                        "mode_info": mode_public(current["mode"]),
+                        "manual_lock": manual_mode_lock_status(),
+                    },
+                )
+
+            if url.path == "/api/survey/case":
+                action = str(payload.get("action") or "create").lower()
+                if action == "create":
+                    return self._json(200, survey_create_case(str(payload.get("name") or "")))
+                if action == "select":
+                    return self._json(200, survey_select_case(str(payload.get("case_id") or "")))
+                raise ValueError("action must be create or select")
+
+            if url.path == "/api/survey/site":
+                action = str(payload.get("action") or "create").lower()
+                case_id = str(payload.get("case_id") or "")
+                if action == "create":
+                    fix = latest_fix_coords(max_age=180.0)
+                    lat = float(payload["lat"]) if payload.get("lat") is not None else (fix["lat"] if fix else None)
+                    lon = float(payload["lon"]) if payload.get("lon") is not None else (fix["lon"] if fix else None)
+                    return self._json(
+                        200,
+                        survey_create_site(
+                            case_id,
+                            str(payload.get("name") or ""),
+                            address=payload.get("address"),
+                            lat=lat,
+                            lon=lon,
+                            gps_source="hardware" if fix and lat is not None else None,
+                        ),
+                    )
+                if action == "select":
+                    return self._json(
+                        200,
+                        survey_select_site(case_id, str(payload.get("site_id") or "")),
+                    )
+                if action == "update_location":
+                    fix = latest_fix_coords(max_age=180.0)
+                    lat = float(payload["lat"]) if payload.get("lat") is not None else None
+                    lon = float(payload["lon"]) if payload.get("lon") is not None else None
+                    if lat is None and lon is None and fix:
+                        lat, lon = fix["lat"], fix["lon"]
+                    return self._json(
+                        200,
+                        survey_update_site_location(
+                            case_id,
+                            str(payload.get("site_id") or ""),
+                            address=payload.get("address"),
+                            lat=lat,
+                            lon=lon,
+                            gps_source="hardware" if lat is not None and lon is not None else None,
+                        ),
+                    )
+                raise ValueError("action must be create, select, or update_location")
+
+            if url.path == "/api/survey/scan/start":
+                return self._json(200, start_survey_scan(payload))
+
+            if url.path == "/api/survey/scan/stop":
+                return self._json(200, stop_survey_scan())
 
             if url.path == "/api/baseline":
                 include_ssids = bool(payload.get("include_ssids", True))
@@ -1809,6 +2629,50 @@ class Handler(BaseHTTPRequestHandler):
                 include_ssids = bool(payload.get("include_ssids", True))
                 result = ignore_current_alerts(include_ssids=include_ssids)
                 return self._json(200, result)
+
+            if url.path == "/api/tags":
+                action = str(payload.get("action") or "add").strip().lower()
+                if action in {"add", "create", "upsert"}:
+                    entry = add_tag(
+                        TAGS_PATH,
+                        kind=str(payload.get("kind") or "mac"),
+                        key=str(payload.get("key") or payload.get("address") or payload.get("ssid") or ""),
+                        label=payload.get("label"),
+                        note=payload.get("note"),
+                    )
+                    clear_overview_cache()
+                    return self._json(200, {"ok": True, "tag": entry, "tags": list_tags(TAGS_PATH)})
+                if action in {"remove", "delete"}:
+                    removed = remove_tag(
+                        TAGS_PATH,
+                        tag_id=payload.get("id") or payload.get("tag_id"),
+                        kind=payload.get("kind"),
+                        key=payload.get("key") or payload.get("address") or payload.get("ssid"),
+                    )
+                    clear_overview_cache()
+                    return self._json(200, {"ok": removed, "tags": list_tags(TAGS_PATH)})
+                raise ValueError("action must be add or remove")
+
+            if url.path == "/api/home-alerts/refresh":
+                # Non-blocking: evaluator runs in a background thread so Live polls stay fast.
+                sync = bool(payload.get("sync"))
+                if sync:
+                    result = refresh_home_alerts(
+                        DB_PATH,
+                        HOME_ALERTS_PATH,
+                        ignored_macs=ignored_mac_set(),
+                        ignored_ssids=set(ignored_ssids()),
+                    )
+                    clear_overview_cache()
+                    return self._json(200, {**result, "status": "done", "refresh": manual_refresh_status()})
+                started = request_manual_refresh(
+                    DB_PATH,
+                    HOME_ALERTS_PATH,
+                    ignored_macs_fn=lambda: list(ignored_mac_set()),
+                    ignored_ssids_fn=ignored_ssids,
+                    on_done=lambda _payload: clear_overview_cache(),
+                )
+                return self._json(200, started)
 
             if url.path == "/api/travel/clear":
                 result = clear_travel_data(
@@ -1919,6 +2783,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": str(exc)})
 
 
+def _persist_manual_mode_lock(payload: dict | None) -> None:
+    cfg = settings()
+    if payload:
+        cfg["manual_mode_lock"] = {
+            "mode": payload.get("mode"),
+            "until": float(payload.get("until") or 0),
+        }
+    else:
+        cfg.pop("manual_mode_lock", None)
+    to_save = {k: v for k, v in cfg.items() if k != "recent_window_seconds"}
+    save_json(SETTINGS_PATH, to_save)
+
+
 def main():
     SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not SETTINGS_PATH.exists():
@@ -1926,7 +2803,24 @@ def main():
     if not IGNORED_SSIDS_PATH.exists():
         save_json(IGNORED_SSIDS_PATH, [])
 
+    set_manual_mode_lock_persister(_persist_manual_mode_lock)
+    try:
+        restore_manual_mode_lock(settings().get("manual_mode_lock"))
+    except Exception as exc:  # noqa: BLE001
+        print(f"manual_mode_lock restore failed: {exc}", flush=True)
+
     maybe_run_retention(force=True)
+
+    try:
+        start_home_alert_worker(
+            db_path=DB_PATH,
+            store_path=HOME_ALERTS_PATH,
+            ignored_macs_fn=lambda: list(ignored_mac_set()),
+            ignored_ssids_fn=ignored_ssids,
+            run_immediately=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"home_alerts worker failed to start: {exc}", flush=True)
 
     boot = boot_collection_policy()
     print(f"boot_collection_policy: {boot.get('action')} mode={boot.get('mode')}", flush=True)

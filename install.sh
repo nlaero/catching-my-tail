@@ -116,6 +116,9 @@ rsync -a --delete \
   --exclude 'gps_track.jsonl' \
   --exclude '*.sqlite3' \
   --exclude '*.sqlite3-*' \
+  --exclude 'home_alerts.json' \
+  --exclude 'tags.json' \
+  --exclude 'survey_cases.json' \
   "$SCRIPT_DIR/ui/" "$PREFIX/ui/"
 rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' \
   "$SCRIPT_DIR/cyt-core/" "$PREFIX/cyt-core/"
@@ -218,7 +221,7 @@ Install complete.
 Next steps:
   1. Dual-radio: keep LAN on one iface; put monitor capture on $KISMET_SOURCE only.
   2. Optional WiGLE: edit $PREFIX/ui/wigle.env (chmod 600) then restart cyt-ui.
-  3. Optional GPS: plug USB GPS / configure gpsd; UI uses hardware track (CYT_GPS_TRACK).
+  3. Optional GPS: plug USB GPS, let gpsd own the by-id tty; UI polls gpsd (CYT_GPS_TRACK).
   4. Start services:
        sudo systemctl start cyt-ui cyt-serve
        # then open http://<host>:$CYT_UI_PORT and pick HOME / MOBILE / TRAVEL

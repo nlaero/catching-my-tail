@@ -6,6 +6,9 @@ wigle.env
 settings.json
 map_locations.json
 ignored_ssids.json
+home_alerts.json
+tags.json
+survey_cases.json
 gps_track.jsonl
 .cyt-ingest.service.tmp
 wigle_cache/

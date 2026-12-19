@@ -277,8 +277,8 @@ async function load() {
 
   const recentForm = $("recent-form");
   if (recentForm) {
-    recentForm.recent_hours.value = cfg.recent_hours != null ? cfg.recent_hours : 4;
-    recentForm.recent_minutes.value = cfg.recent_minutes != null ? cfg.recent_minutes : 0;
+    recentForm.recent_hours.value = cfg.recent_hours != null ? cfg.recent_hours : 0;
+    recentForm.recent_minutes.value = cfg.recent_minutes != null ? cfg.recent_minutes : 1;
   }
 
   const ref = $("mode-preset-ref");

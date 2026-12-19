@@ -1,8 +1,13 @@
 # CYT Kismet site overrides — install as /etc/kismet/kismet_site.conf
 # Dual-radio: use a dedicated USB monitor iface (NOT your LAN/wifi client iface).
 # Placeholder __KISMET_SOURCE__ defaults to wlan1; change to your monitor-capable iface.
+#
+# Tri-band hop (2.4 / 5 / 6 GHz). If the adapter cannot use 5 or 6 GHz, set the
+# matching band*ghz flag to false.
+# GPS: gpsd should own the USB receiver. Leave this gps= line if gpsd is installed.
 
-source=__KISMET_SOURCE__:name=usb-mon,type=linuxwifi
+source=__KISMET_SOURCE__:name=usb-mon,type=linuxwifi,channel_hop=true,band24ghz=true,band5ghz=true,band6ghz=true
+gps=gpsd:host=localhost,port=2947,name=usb-gps
 log_prefix=__KISMET_LOG_DIR__/
 log_title=cyt
 log_types=kismet

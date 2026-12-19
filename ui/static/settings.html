@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1410">
-  <title>Settings · Catching Your Tail</title>
+  <title>Settings · Catching Your Tail -Nate's Mod</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
@@ -15,7 +15,7 @@
     <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu">
       <span class="nav-toggle-bars" aria-hidden="true"></span>
     </button>
-    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail</a></h1>
+    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail -Nate's Mod</a></h1>
   </header>
 
   <div class="nav-backdrop is-closed" id="nav-backdrop" aria-hidden="true"></div>
@@ -29,11 +29,13 @@
     <section class="nav-block nav-block-links">
       <ul class="site-nav-list">
         <li><a href="/">Live Capture</a></li>
+        <li><a href="/survey">Site Survey</a></li>
         <li><a href="/map">SSID Location Map</a></li>
         <li><a href="/probe-history">Probe History Log</a></li>
         <li><a href="/regular">Devices Regularly Seen</a></li>
         <li><a href="/seen">Seen in period</a></li>
         <li><a href="/ignore">Ignore list</a></li>
+        <li><a href="/tags">Tags</a></li>
         <li><a href="/settings" aria-current="page">Settings</a></li>
         <li><a href="/help">Operating Instructions</a></li>
       </ul>
@@ -136,6 +138,7 @@
             <option value="HOME">HOME</option>
             <option value="MOBILE">MOBILE</option>
             <option value="TRAVEL">TRAVEL</option>
+            <option value="SITE_SURVEY">SITE SURVEY</option>
           </select>
         </label>
         <button type="submit" class="primary">Connect &amp; map</button>
@@ -203,8 +206,8 @@
       </form>
       <div class="mode-preset-ref" id="mode-preset-ref"></div>
 
-      <h4>Recent activity display</h4>
-      <p class="hint">How far back the home-page <strong>Recent activity</strong> list looks. Display only — does not change alerts (those use the mode window above). Persist across reboots.</p>
+      <h4>Live Activity display</h4>
+      <p class="hint">How far back the Live Capture <strong>Live Activity</strong> list looks (MACs + probe SSIDs, all modes). Default 1 minute. Display only — does not change alerts (those use the mode window above). Persist across reboots.</p>
       <form id="recent-form" class="stack-form inline settings">
         <label>Hours
           <input name="recent_hours" id="recent-hours" type="number" min="0" max="168" step="1">
@@ -248,6 +251,10 @@
       <h4>Ignore list</h4>
       <p class="hint">MACs and SSIDs excluded from alerts live on their own page (per-row Remove + Remove all).</p>
       <p><a class="primary btn" href="/ignore">Open ignore list →</a></p>
+
+      <h4>Tags</h4>
+      <p class="hint">Watchlist MACs / probe SSIDs. Tagged sightings raise an immediate Live alert in any mode.</p>
+      <p><a class="primary btn" href="/tags">Open tags →</a></p>
 
       <h4>Clear travel data</h4>
       <div class="clear-box" id="clear-box">

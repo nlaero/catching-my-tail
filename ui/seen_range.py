@@ -1,7 +1,6 @@
 """Devices / SSIDs observed in a user-specified local date-time range."""
 from __future__ import annotations
 
-import json
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -12,6 +11,9 @@ from zoneinfo import ZoneInfo
 DISPLAY_TZ = ZoneInfo("America/New_York")
 MAX_RANGE_SECONDS = 31 * 86400  # ~1 month
 DEFAULT_RANGE_SECONDS = 24 * 3600
+# Seen-in-period label only (not a permanent device attribute).
+PASSERBY_OBS = 2
+PASSERBY_MIN_BREAK_SECONDS = 15 * 60
 
 
 @dataclass
@@ -22,6 +24,12 @@ class _Agg:
     ssids: set[str] = field(default_factory=set)
     addresses: set[str] = field(default_factory=set)
     sessions: set[str] = field(default_factory=set)
+
+    def is_passerby(self) -> bool:
+        """Exactly 2 observations in-range with ≥15 minutes between them."""
+        if self.observations != PASSERBY_OBS:
+            return False
+        return (self.last_seen - self.first_seen) >= PASSERBY_MIN_BREAK_SECONDS
 
 
 def parse_local_dt(value: str | None, *, end_of_minute: bool = False) -> float | None:
@@ -57,6 +65,7 @@ def format_local(ts: float | None) -> str | None:
 
 
 def _row_payload(kind: str, key: str, agg: _Agg, *, ignored: bool, label: str = "") -> dict:
+    passerby = agg.is_passerby()
     return {
         "kind": kind,
         "key": key,
@@ -67,6 +76,9 @@ def _row_payload(kind: str, key: str, agg: _Agg, *, ignored: bool, label: str = 
         "last_seen": agg.last_seen,
         "first_seen_local": format_local(agg.first_seen),
         "last_seen_local": format_local(agg.last_seen),
+        "span_seconds": max(0.0, float(agg.last_seen) - float(agg.first_seen)),
+        "passerby": passerby,
+        "range_labels": ["passerby"] if passerby else [],
         "ssids": sorted(agg.ssids)[:40],
         "ssid_count": len(agg.ssids),
         "addresses": sorted(agg.addresses)[:40] if kind == "ssid" else [],
@@ -106,64 +118,70 @@ def list_seen_in_range(
 
     macs: dict[str, _Agg] = {}
     ssids: dict[str, _Agg] = {}
+    scanned = 0
+    started = time.time()
 
     conn = sqlite3.connect(str(db_path), timeout=30)
     try:
         conn.execute("PRAGMA busy_timeout=30000")
-        cur = conn.execute(
-            """
-            SELECT protocol, address, observed_at, body
-            FROM observations
-            WHERE observed_at BETWEEN ? AND ?
-            ORDER BY observed_at
-            """,
-            (float(start_ts), float(end_ts)),
-        )
-        scanned = 0
-        for protocol, address, observed_at, body_raw in cur:
-            scanned += 1
-            if protocol != "wifi":
-                continue
-            addr = (address or "").upper()
-            if not addr:
-                continue
-            try:
-                body = json.loads(body_raw) if body_raw else {}
-            except json.JSONDecodeError:
-                body = {}
-            obs_kind = body.get("kind")
-            # SSID always means directed/probe (requested) names — never AP beacons alone.
-            raw_ssid = body.get("ssid")
-            probe_ssid = None
-            if obs_kind == "probe" and isinstance(raw_ssid, str):
-                probe_ssid = raw_ssid.strip() or None
-            session = body.get("session")
-            ts = float(observed_at)
+        # Fast path: aggregate MACs in SQL (uses observed_at index) — no per-row JSON parse.
+        if kind in {"all", "mac"}:
+            cur = conn.execute(
+                """
+                SELECT address,
+                       COUNT(*) AS observations,
+                       MIN(observed_at) AS first_seen,
+                       MAX(observed_at) AS last_seen
+                FROM observations
+                WHERE observed_at BETWEEN ? AND ?
+                  AND protocol = 'wifi'
+                  AND address IS NOT NULL
+                  AND address != ''
+                GROUP BY address
+                """,
+                (float(start_ts), float(end_ts)),
+            )
+            for address, observations, first_seen, last_seen in cur:
+                addr = (address or "").upper()
+                if not addr:
+                    continue
+                scanned += int(observations or 0)
+                macs[addr] = _Agg(
+                    first_seen=float(first_seen),
+                    last_seen=float(last_seen),
+                    observations=int(observations or 0),
+                )
 
-            if kind in {"all", "mac"}:
-                agg = macs.get(addr)
-                if agg is None:
-                    agg = _Agg(first_seen=ts, last_seen=ts)
-                    macs[addr] = agg
-                agg.observations += 1
-                agg.first_seen = min(agg.first_seen, ts)
-                agg.last_seen = max(agg.last_seen, ts)
-                if probe_ssid:
-                    agg.ssids.add(probe_ssid)
-                if session:
-                    agg.sessions.add(str(session))
-
-            if probe_ssid and kind in {"all", "ssid"}:
-                sagg = ssids.get(probe_ssid)
-                if sagg is None:
-                    sagg = _Agg(first_seen=ts, last_seen=ts)
-                    ssids[probe_ssid] = sagg
-                sagg.observations += 1
-                sagg.first_seen = min(sagg.first_seen, ts)
-                sagg.last_seen = max(sagg.last_seen, ts)
-                sagg.addresses.add(addr)
-                if session:
-                    sagg.sessions.add(str(session))
+        # Probe SSIDs: SQL aggregate. For kind=all, skip when the window is large —
+        # json_extract GROUP BY over ~1M rows dominates; MACs remain the primary list.
+        want_ssids = kind == "ssid" or (kind == "all" and span <= 6 * 3600)
+        if want_ssids:
+            cur = conn.execute(
+                """
+                SELECT json_extract(body, '$.ssid') AS ssid,
+                       COUNT(*) AS observations,
+                       MIN(observed_at) AS first_seen,
+                       MAX(observed_at) AS last_seen
+                FROM observations
+                WHERE observed_at BETWEEN ? AND ?
+                  AND protocol = 'wifi'
+                  AND json_extract(body, '$.kind') = 'probe'
+                  AND length(coalesce(json_extract(body, '$.ssid'), '')) > 0
+                GROUP BY ssid
+                """,
+                (float(start_ts), float(end_ts)),
+            )
+            for ssid, observations, first_seen, last_seen in cur:
+                name = (ssid or "").strip()
+                if not name:
+                    continue
+                if kind == "ssid":
+                    scanned += int(observations or 0)
+                ssids[name] = _Agg(
+                    first_seen=float(first_seen),
+                    last_seen=float(last_seen),
+                    observations=int(observations or 0),
+                )
     finally:
         conn.close()
 
@@ -197,6 +215,48 @@ def list_seen_in_range(
     rows.sort(key=lambda r: (-r["observations"], -r["last_seen"], r["key"]))
     truncated = len(rows) > limit
     rows = rows[:limit]
+    passerby_count = sum(1 for r in rows if r.get("passerby"))
+
+    # Optional: fill sessions for MAC-only queries on the truncated result set.
+    if kind == "mac" and rows:
+        top = [r["key"] for r in rows[: min(80, len(rows))]]
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=10)
+            try:
+                conn.execute("PRAGMA busy_timeout=10000")
+                for i in range(0, len(top), 40):
+                    chunk = top[i : i + 40]
+                    placeholders = ",".join("?" * len(chunk))
+                    cur = conn.execute(
+                        f"""
+                        SELECT address, json_extract(body, '$.session') AS session,
+                               json_extract(body, '$.ssid') AS ssid,
+                               json_extract(body, '$.kind') AS kind
+                        FROM observations
+                        WHERE observed_at BETWEEN ? AND ?
+                          AND address IN ({placeholders})
+                        """,
+                        [float(start_ts), float(end_ts), *chunk],
+                    )
+                    by_addr = {r["key"]: r for r in rows if r["key"] in chunk}
+                    for address, session, ssid, obs_kind in cur:
+                        payload = by_addr.get((address or "").upper())
+                        if not payload:
+                            continue
+                        if session:
+                            sess = payload.setdefault("sessions", [])
+                            if session not in sess and len(sess) < 12:
+                                sess.append(str(session))
+                        if obs_kind == "probe" and isinstance(ssid, str) and ssid.strip():
+                            names = payload.setdefault("ssids", [])
+                            name = ssid.strip()
+                            if name not in names and len(names) < 40:
+                                names.append(name)
+                                payload["ssid_count"] = len(names)
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
 
     return {
         "timezone": "America/New_York",
@@ -213,9 +273,20 @@ def list_seen_in_range(
         "count": len(rows),
         "mac_count": sum(1 for r in rows if r["kind"] == "mac"),
         "ssid_count": sum(1 for r in rows if r["kind"] == "ssid"),
+        "passerby_count": passerby_count,
+        "passerby_rule": {
+            "observations": PASSERBY_OBS,
+            "min_break_seconds": PASSERBY_MIN_BREAK_SECONDS,
+            "note": (
+                "Passerby is a Seen-in-period label for this range only "
+                "(exactly 2 observations with ≥15 minutes between them). "
+                "It is not a permanent device label."
+            ),
+        },
         "results": rows,
         "generated_at": time.time(),
         "generated_at_local": format_local(time.time()),
+        "elapsed_seconds": round(time.time() - started, 3),
     }
 
 

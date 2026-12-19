@@ -30,7 +30,7 @@ async function api(path, opts = {}) {
   return data;
 }
 
-function paintList(known, ignoredSsids) {
+function paintList(known, ignoredSsids, ignoredSsidRows) {
   const box = $("known-list");
   const count = $("ignore-count");
   const removeAll = $("remove-all-btn");
@@ -56,8 +56,9 @@ function paintList(known, ignoredSsids) {
     item.className = "ignore-item";
     const label = entry.label ? ` ${esc(entry.label)}` : "";
     const vendor = entry.vendor ? ` · ${esc(entry.vendor)}` : "";
+    const band = esc((window.cytBand && window.cytBand.label(entry)) || entry.band_label || "band unknown");
     item.innerHTML =
-      `<span class="ignore-item-main"><code>${esc(entry.protocol)}</code> <code>${esc(entry.address)}</code>${label}${vendor}</span>`;
+      `<span class="ignore-item-main"><code>${esc(entry.protocol)}</code> <code>${esc(entry.address)}</code>${label}${vendor} · ${band}</span>`;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = "Remove";
@@ -76,10 +77,15 @@ function paintList(known, ignoredSsids) {
     box.append(item);
   }
 
+  const ssidBand = {};
+  for (const row of ignoredSsidRows || []) {
+    if (row && row.key) ssidBand[row.key] = row;
+  }
   for (const ssid of ssids) {
     const item = document.createElement("div");
     item.className = "ignore-item";
-    item.innerHTML = `<span class="ignore-item-main">SSID <strong>${esc(ssid)}</strong></span>`;
+    const band = esc((window.cytBand && window.cytBand.label(ssidBand[ssid])) || (ssidBand[ssid] && ssidBand[ssid].band_label) || "band unknown");
+    item.innerHTML = `<span class="ignore-item-main">SSID <strong>${esc(ssid)}</strong> · ${band}</span>`;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = "Remove";
@@ -103,7 +109,7 @@ async function load() {
   $("error").hidden = true;
   $("toast").hidden = true;
   const data = await api("/api/known");
-  paintList(data.known, data.ignored_ssids);
+  paintList(data.known, data.ignored_ssids, data.ignored_ssid_rows);
 }
 
 $("known-form").addEventListener("submit", async (event) => {

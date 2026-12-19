@@ -1,6 +1,6 @@
 "use strict";
 
-/** Menu USB Wi‑Fi capture adapter status (wlan1 / ath9k / monitor). */
+/** Menu USB Wi‑Fi capture adapter status (wlan1 / mt7921u / monitor). */
 (function () {
   const $ = (id) => document.getElementById(id);
   const box = $("wifi-status");
@@ -21,16 +21,16 @@
       return {
         text: "USB Wi‑Fi: not detected",
         tone: "bad",
-        detail: "Expected wlan1 (ath9k_htc) for Kismet monitor capture.",
+        detail: "Expected wlan1 (MT7921 / mt7921u) for Kismet monitor capture.",
       };
     }
     const driver = pref.driver || "unknown";
     const iface = pref.iface || "?";
     const iwType = (pref.iw && pref.iw.type) || pref.role || "unknown";
     const monitor = /monitor/i.test(iwType) || iface.endsWith("mon");
-    const ath = /ath9k/i.test(driver);
+    const capture = /mt7921|ath9k/i.test(driver);
     let tone = "warn";
-    if (monitor && (ath || iface === "wlan1mon" || iface === "wlan1")) tone = "ok";
+    if (monitor && (capture || iface === "wlan1mon" || iface === "wlan1")) tone = "ok";
     else if (!data.ok) tone = "bad";
     const text = `USB Wi‑Fi: ${iface} · ${driver} · ${monitor ? "monitor" : iwType}`;
     let detail = "";

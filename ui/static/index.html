@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#0f1410">
-  <title>Live Capture · Catching Your Tail</title>
+  <title>Live Capture · Catching Your Tail -Nate's Mod</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
@@ -15,7 +15,7 @@
     <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu">
       <span class="nav-toggle-bars" aria-hidden="true"></span>
     </button>
-    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail</a></h1>
+    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail -Nate's Mod</a></h1>
   </header>
 
   <div class="nav-backdrop is-closed" id="nav-backdrop" aria-hidden="true"></div>
@@ -29,11 +29,13 @@
     <section class="nav-block nav-block-links">
       <ul class="site-nav-list">
         <li><a href="/" aria-current="page">Live Capture</a></li>
+        <li><a href="/survey">Site Survey</a></li>
         <li><a href="/map">SSID Location Map</a></li>
         <li><a href="/probe-history">Probe History Log</a></li>
         <li><a href="/regular">Devices Regularly Seen</a></li>
         <li><a href="/seen">Seen in period</a></li>
         <li><a href="/ignore">Ignore list</a></li>
+        <li><a href="/tags">Tags</a></li>
         <li><a href="/settings">Settings</a></li>
         <li><a href="/help">Operating Instructions</a></li>
       </ul>
@@ -43,6 +45,16 @@
       <button type="button" class="primary" id="baseline-btn">Ignore all currently seen</button>
       <button type="button" class="primary" id="ignore-alerts-btn">Ignore devices in Alerts</button>
       <p class="hint" id="baseline-status" hidden></p>
+    </section>
+
+    <section class="nav-block nav-block-survey" id="survey-nav-box" hidden>
+      <h2 class="nav-heading">Site Survey</h2>
+      <p class="hint" id="survey-nav-status">Create/select Case + Site, then Start scanning.</p>
+      <div class="actions">
+        <a class="btn primary" href="/survey">Open Site Survey</a>
+        <button type="button" class="primary" id="survey-nav-start" hidden>Start scanning</button>
+        <button type="button" class="danger" id="survey-nav-stop" hidden>Stop scanning</button>
+      </div>
     </section>
 
     <section class="nav-block nav-block-connection">
@@ -64,7 +76,16 @@
     <div id="error" class="error" hidden></div>
     <div id="mode-gate" class="mode-gate" hidden>
       <strong>Select a mode to start collection</strong>
-      <p>Open the menu and choose HOME, MOBILE, or TRAVEL. Capture stays off until a mode is selected. On later boots, a saved mode resumes automatically.</p>
+      <p>Open the menu and choose HOME, MOBILE, TRAVEL, or SITE SURVEY. Capture stays off until a mode is selected (SITE SURVEY also needs Start scanning). On later boots, a saved mode resumes automatically.</p>
+    </div>
+    <div id="survey-gate" class="mode-gate" hidden>
+      <strong>SITE SURVEY — case &amp; site required</strong>
+      <p id="survey-gate-msg">Create or select a Case and Site, then Start scanning. Capture stays off until then.</p>
+      <p class="actions" style="margin-top:0.65rem">
+        <a class="btn primary" href="/survey">Open Site Survey</a>
+        <button type="button" class="primary" id="survey-live-start" hidden>Start scanning</button>
+        <button type="button" class="danger" id="survey-live-stop" hidden>Stop scanning</button>
+      </p>
     </div>
 
     <div class="sort-bar">
@@ -78,34 +99,50 @@
       </label>
     </div>
 
-    <section>
-      <h2>Alerts</h2>
-      <p class="hint">Recurring MACs and directed probe SSIDs (state ≠ observed) under the current mode thresholds. Probe names show as <em>probes:</em> on MAC rows.</p>
+    <div class="live-tabs" id="live-tabs" role="tablist" aria-label="Live Capture views">
+      <button type="button" class="live-tab active" role="tab" id="tab-live" data-tab="live" aria-selected="true" aria-controls="panel-live">Live Activity <span class="tab-count" id="tab-count-live">0</span></button>
+      <button type="button" class="live-tab" role="tab" id="tab-alerts" data-tab="alerts" aria-selected="false" aria-controls="panel-alerts">Alerts <span class="tab-count" id="tab-count-alerts">0</span></button>
+      <button type="button" class="live-tab" role="tab" id="tab-lingerers" data-tab="lingerers" aria-selected="false" aria-controls="panel-lingerers">Lingerers <span class="tab-count" id="tab-count-lingerers">0</span></button>
+    </div>
+
+    <section class="live-panel" id="panel-live" role="tabpanel" aria-labelledby="tab-live">
+      <div class="section-head">
+        <h2 class="visually-hidden">Live Activity</h2>
+        <button type="button" class="ghost" id="recent-clear-btn" title="Drop only MACs/SSIDs with no observation longer than the Live Activity period. Still-detected stay. Does not wipe logs or alerts.">Clear list</button>
+      </div>
+      <div id="recent"></div>
+      <p id="recent-empty" class="empty" hidden>No live activity in the lookback window.</p>
+    </section>
+
+    <section class="live-panel" id="panel-alerts" role="tabpanel" aria-labelledby="tab-alerts" hidden>
+      <div class="section-head">
+        <h2 class="visually-hidden">Alerts</h2>
+        <div class="list-row-actions">
+          <button type="button" class="ghost" id="home-alerts-refresh-btn" hidden title="Run the HOME background alert evaluator now (does not block Live).">Check alerts now</button>
+          <button type="button" class="ghost" id="alerts-clear-btn" title="Hide currently listed alerts until those devices are seen again. Does not delete observation data or the HOME alert store.">Clear Alerts</button>
+        </div>
+      </div>
       <div id="alerts"></div>
       <p id="alerts-empty" class="empty" hidden>No recurring alerts right now.</p>
     </section>
 
-    <section>
-      <h2>Probes / directed SSIDs</h2>
-      <p class="hint">Named probe SSIDs in the window — shown even when not yet “recurring”. Includes MAC rows that probed a name and directed-SSID rows.</p>
-      <div id="probes"></div>
-      <p id="probes-empty" class="empty" hidden>No named probes in the current window.</p>
-    </section>
-
-    <section>
-      <h2>Recent activity</h2>
-      <p class="hint" id="recent-hint">Display lookback only (edit Hours/Minutes in <a href="/settings#sec-modes">Settings</a>) — does not change alerts. Same sort. Manage ignore lists in <a href="/settings#sec-other">Settings</a>.</p>
-      <div id="recent"></div>
+    <section class="live-panel" id="panel-lingerers" role="tabpanel" aria-labelledby="tab-lingerers" hidden>
+      <div class="section-head">
+        <h2 class="visually-hidden">Lingerers</h2>
+        <button type="button" class="ghost" id="lingerers-clear-btn" title="Drop only lingerers with no observation longer than the Live Activity period. Still-detected stay. Does not wipe logs or alerts.">Clear list</button>
+      </div>
+      <div id="lingerers"></div>
+      <p id="lingerers-empty" class="empty" hidden>None Detected</p>
     </section>
 
     <footer>
-      <p>Local analysis only · Recurrence is not proof of identity or following · Kismet UI stays on loopback :2501 · CYT serve :8765 · <a href="/settings">Settings</a></p>
       <p id="updated"></p>
     </footer>
   </div>
   <script src="/chrome.js"></script>
   <script src="/gps-status.js"></script>
   <script src="/wifi-status.js"></script>
+  <script src="/band.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

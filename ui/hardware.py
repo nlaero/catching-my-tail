@@ -79,7 +79,7 @@ def list_wifi_adapters() -> list[dict]:
             "role": role,
             "iw": _iw_info(name),
             "capture_candidate": bool(
-                re.search(r"ath9k|rt28|rtl8|mt76|iwlwifi", driver, re.I)
+                re.search(r"ath9k|rt28|rtl8|mt76|mt7921|iwlwifi", driver, re.I)
             )
             or name in {"wlan1", "wlan1mon"},
         }
@@ -106,17 +106,21 @@ def capture_adapter_status() -> dict:
         preferred
         and (
             preferred["iface"] in {"wlan1", "wlan1mon"}
+            or "mt7921" in (preferred.get("driver") or "")
             or "ath9k" in (preferred.get("driver") or "")
         )
     )
     hints = []
+    driver = (preferred or {}).get("driver") or ""
     if not adapters:
         hints.append("No wlan* interfaces found. Plug in a USB Wi‑Fi adapter that supports monitor mode.")
     elif not preferred:
-        hints.append("No dedicated capture adapter detected. CYT expects USB wlan1 (ath9k_htc) for Kismet.")
+        hints.append("No dedicated capture adapter detected. CYT expects USB wlan1 (MT7921 / mt7921u) for Kismet.")
     else:
-        if "ath9k" in (preferred.get("driver") or ""):
-            hints.append(f"{preferred['iface']} looks like an Atheros USB capture stick ({preferred['driver']}).")
+        if "mt7921" in driver:
+            hints.append(f"{preferred['iface']} looks like a MediaTek MT7921 USB capture radio ({driver}).")
+        elif "ath9k" in driver:
+            hints.append(f"{preferred['iface']} looks like an Atheros USB capture stick ({driver}).")
         if preferred["iface"] == "wlan1" and not any(a["iface"] == "wlan1mon" for a in adapters):
             hints.append("wlan1 is present but not in monitor mode yet — Kismet usually creates wlan1mon when started.")
         if any(a["iface"] == "wlan1mon" for a in adapters):
@@ -125,7 +129,7 @@ def capture_adapter_status() -> dict:
         "ok": ok,
         "preferred": preferred,
         "adapters": adapters,
-        "expected": {"iface": "wlan1", "driver_hint": "ath9k_htc", "monitor": "wlan1mon"},
+        "expected": {"iface": "wlan1", "driver_hint": "mt7921u", "monitor": "wlan1mon"},
         "hints": hints,
         "kismet_site": "/etc/kismet/kismet_site.conf",
     }
@@ -133,18 +137,27 @@ def capture_adapter_status() -> dict:
 
 def serial_gps_devices() -> list[str]:
     found: list[str] = []
-    for pattern in ("ttyUSB*", "ttyACM*"):
-        found.extend(str(p) for p in sorted(Path("/dev").glob(pattern)))
     by_id = Path("/dev/serial/by-id")
     if by_id.is_dir():
         found.extend(str(p) for p in sorted(by_id.iterdir()))
-    # dedupe
+    for pattern in ("ttyUSB*", "ttyACM*"):
+        found.extend(str(p) for p in sorted(Path("/dev").glob(pattern)))
+    # Prefer by-id; drop tty nodes already represented by a by-id symlink.
+    seen_real: set[str] = set()
     seen: set[str] = set()
     out: list[str] = []
     for item in found:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
+        if item in seen:
+            continue
+        try:
+            real = str(Path(item).resolve())
+        except OSError:
+            real = item
+        if real in seen_real:
+            continue
+        seen.add(item)
+        seen_real.add(real)
+        out.append(item)
     return out
 
 

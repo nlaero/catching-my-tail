@@ -81,6 +81,31 @@ a { color: var(--accent); }
 }
 .site-header .brand-text:hover { color: var(--accent); }
 
+.header-mode {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0.15rem 0.45rem;
+  max-width: 7.5rem;
+  font-family: var(--mono, "IBM Plex Mono", ui-monospace, monospace);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+  text-transform: uppercase;
+  color: var(--muted, #9aa894);
+  border: 1px solid rgba(42, 56, 44, 0.85);
+  border-radius: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  user-select: none;
+}
+.header-mode[data-mode="HOME"] { color: #b7c9a8; }
+.header-mode[data-mode="TRAVEL"] { color: #c4a35a; }
+.header-mode[data-mode="MOBILE"] { color: #8eb4c9; }
+.header-mode[data-mode="SITE_SURVEY"] { color: #c9a88e; }
+
 .nav-toggle {
   flex: 0 0 auto;
   width: var(--touch);
@@ -381,10 +406,86 @@ section h2 {
   margin: 0 0 0.35rem;
   letter-spacing: 0.01em;
 }
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin: 0 0 0.35rem;
+}
+.section-head h2 {
+  margin: 0;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
 section .hint {
   color: var(--muted);
   font-size: 0.85rem;
   margin: 0 0 0.75rem;
+}
+
+.live-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0 0 0.85rem;
+}
+.live-tab {
+  flex: 1 1 auto;
+  min-width: 6.5rem;
+  min-height: 2.6rem;
+  padding: 0.35rem 0.65rem;
+  font-family: var(--sans, "IBM Plex Sans", sans-serif);
+  font-weight: 700;
+  font-size: 0.82rem;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+  background: rgba(12, 18, 13, 0.55);
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  cursor: pointer;
+}
+.live-tab.active {
+  color: #e8f0e4;
+  background: #1e3324;
+  border-color: #3d6a42;
+}
+.live-tab .tab-count {
+  display: inline-block;
+  margin-left: 0.35rem;
+  padding: 0.08rem 0.45rem;
+  font-family: var(--mono, "IBM Plex Mono", monospace);
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: inherit;
+  border: 1px solid rgba(154, 168, 148, 0.35);
+  border-radius: 999px;
+  vertical-align: middle;
+}
+.live-tab.active .tab-count {
+  border-color: rgba(223, 245, 223, 0.35);
+}
+.live-panel[hidden] {
+  display: none !important;
+}
+.row.list-row.tagged-alert {
+  border-color: #a33a3a;
+  background: rgba(120, 28, 28, 0.28);
+  box-shadow: inset 3px 0 0 #d64545;
+}
+.row.list-row.tagged-alert .badge.tag {
+  color: #ffb4b4;
+  border-color: rgba(214, 69, 69, 0.7);
 }
 
 .meta {
@@ -525,6 +626,18 @@ section .hint {
 }
 .ignore-list-head h3 {
   margin: 0;
+}
+.list-item.active-pick {
+  border-color: var(--accent);
+  background: rgba(111, 191, 115, 0.08);
+}
+.page-survey h4 {
+  margin: 1rem 0 0.4rem;
+  font-size: 0.95rem;
+}
+.muted {
+  color: var(--muted);
+  font-weight: 400;
 }
 a.btn {
   display: inline-block;
@@ -722,6 +835,11 @@ a.btn {
 }
 .vendor.unknown { color: var(--muted); font-style: italic; }
 .detail.seen { margin-top: 0.25rem; }
+.detail.band-line {
+  color: #d5e7c8;
+  margin-top: 0.15rem;
+  font-variant-numeric: tabular-nums;
+}
 .detail.probe-line {
   color: #b8d4c0;
   margin-top: 0.2rem;
@@ -789,6 +907,10 @@ a.btn {
   white-space: nowrap;
 }
 .badge.obs { color: var(--muted); }
+.badge.tag {
+  color: var(--accent, #c4a35a);
+  border-color: color-mix(in srgb, var(--accent, #c4a35a) 55%, transparent);
+}
 .badge.geo {
   color: #dff5df;
   border: 1px solid #3d6a42;
@@ -796,6 +918,19 @@ a.btn {
   padding: 0.2rem 0.4rem;
   text-transform: none;
   letter-spacing: 0;
+}
+.badge.badge-passerby {
+  color: #c9d4e8;
+  border: 1px solid #3a4a66;
+  border-radius: 0.35rem;
+  padding: 0.2rem 0.4rem;
+  text-transform: none;
+  letter-spacing: 0;
+  margin-top: 0.35rem;
+  display: inline-block;
+}
+.list-row-side .badge + .badge {
+  margin-top: 0.35rem;
 }
 .detail {
   color: var(--muted);
@@ -843,6 +978,18 @@ button.primary, a.btn.primary, a.primary.btn {
 button.danger {
   border-color: #6a3a34;
   color: #f0c4bc;
+}
+button.ghost {
+  background: transparent;
+  border-color: var(--line);
+  color: var(--muted);
+  font-size: 0.85rem;
+  padding: 0.35rem 0.65rem;
+  min-height: 2.2rem;
+}
+button.ghost:hover {
+  color: var(--ink);
+  border-color: var(--accent);
 }
 
 form.inline {

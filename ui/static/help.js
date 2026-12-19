@@ -3,7 +3,7 @@
 const $ = (id) => document.getElementById(id);
 
 async function load() {
-  const response = await fetch("/api/modes", {cache: "no-store"});
+  const response = await fetch("/api/modes?include_sessions=1", {cache: "no-store"});
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
 

@@ -5,6 +5,7 @@ Tracks both MAC addresses and probe-SSIDs. All day/hour bucketing uses America/N
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -23,12 +24,22 @@ MIN_SPAN_DAYS = 14
 MAX_DEVICES_SCAN = 5000
 MAX_SSID_SCAN = 2000
 MAX_TIMELINE_POINTS = 5000
+# Bound full-table scans — patterns only need recent history (HOME digests use 21d).
+LOOKBACK_SECONDS = 21 * 86400  # match HOME digest lookback; enough for weekday patterns
+MAX_PATTERN_MAC_FILL = 120
+MAX_PATTERN_SSID_FILL = 60
+# Cap timestamps per device — a few chatty APs have 100k+ rows and dominate fill time.
+MAX_SLOT_SAMPLES_PER_DEVICE = 800
+_REGULAR_CACHE_TTL = 60.0
+_regular_cache: dict[str, tuple[float, dict]] = {}
+_regular_lock = threading.Lock()
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
+    conn.execute("PRAGMA busy_timeout=30000")
     return conn
 
 
@@ -136,7 +147,11 @@ def _note_ts(agg: _Agg, ts: float) -> None:
         agg.weekend_slot_dates[slot].add(day)
 
 
-def _seed_mac_aggs(db_path: Path) -> dict[str, _Agg]:
+def _lookback_start(now: float | None = None) -> float:
+    return float(now if now is not None else time.time()) - LOOKBACK_SECONDS
+
+
+def _seed_mac_aggs(db_path: Path, *, since: float) -> dict[str, _Agg]:
     conn = _connect(db_path)
     aggs: dict[str, _Agg] = {}
     try:
@@ -147,11 +162,12 @@ def _seed_mac_aggs(db_path: Path) -> dict[str, _Agg]:
                    MIN(observed_at) AS first_seen,
                    MAX(observed_at) AS last_seen
             FROM observations
+            WHERE observed_at >= ?
             GROUP BY address
             ORDER BY MAX(observed_at) DESC
             LIMIT ?
             """,
-            (MAX_DEVICES_SCAN,),
+            (float(since), MAX_DEVICES_SCAN),
         )
         for address, protocol, observations, first_seen, last_seen in rows:
             key = (address or "").upper()
@@ -162,7 +178,7 @@ def _seed_mac_aggs(db_path: Path) -> dict[str, _Agg]:
     return aggs
 
 
-def _seed_ssid_aggs(db_path: Path) -> dict[str, _Agg]:
+def _seed_ssid_aggs(db_path: Path, *, since: float) -> dict[str, _Agg]:
     conn = _connect(db_path)
     aggs: dict[str, _Agg] = {}
     try:
@@ -173,13 +189,14 @@ def _seed_ssid_aggs(db_path: Path) -> dict[str, _Agg]:
                    MIN(observed_at) AS first_seen,
                    MAX(observed_at) AS last_seen
             FROM observations
-            WHERE json_extract(body, '$.kind') = 'probe'
+            WHERE observed_at >= ?
+              AND json_extract(body, '$.kind') = 'probe'
               AND length(coalesce(json_extract(body, '$.ssid'), '')) > 0
             GROUP BY ssid
             ORDER BY MAX(observed_at) DESC
             LIMIT ?
             """,
-            (MAX_SSID_SCAN,),
+            (float(since), MAX_SSID_SCAN),
         )
         for ssid, observations, first_seen, last_seen in rows:
             key = (ssid or "").strip()
@@ -190,47 +207,59 @@ def _seed_ssid_aggs(db_path: Path) -> dict[str, _Agg]:
     return aggs
 
 
-def _fill_mac_slots(db_path: Path, aggs: dict[str, _Agg], keys: list[str]) -> None:
+def _fill_mac_slots(db_path: Path, aggs: dict[str, _Agg], keys: list[str], *, since: float) -> None:
     if not keys:
         return
     conn = _connect(db_path)
     try:
-        for i in range(0, len(keys), 100):
-            chunk = keys[i : i + 100]
-            placeholders = ",".join("?" * len(chunk))
+        # Per-device capped reads — IN() without LIMIT pulls 100k+ rows for loud APs.
+        for address in keys:
+            agg = aggs.get(address)
+            if not agg:
+                continue
             rows = conn.execute(
-                f"SELECT address, observed_at FROM observations WHERE address IN ({placeholders})",
-                chunk,
+                """SELECT observed_at FROM observations
+                   WHERE observed_at >= ? AND address = ?
+                   ORDER BY observed_at
+                   LIMIT ?""",
+                (float(since), address, MAX_SLOT_SAMPLES_PER_DEVICE),
             )
-            for address, observed_at in rows:
-                agg = aggs.get((address or "").upper())
-                if agg:
-                    _note_ts(agg, float(observed_at))
+            for (observed_at,) in rows:
+                _note_ts(agg, float(observed_at))
     finally:
         conn.close()
 
 
-def _fill_ssid_slots(db_path: Path, aggs: dict[str, _Agg], keys: list[str]) -> None:
+def _fill_ssid_slots(db_path: Path, aggs: dict[str, _Agg], keys: list[str], *, since: float) -> None:
     if not keys:
         return
+    keyset = set(keys)
+    samples = {k: 0 for k in keys}
     conn = _connect(db_path)
     try:
-        for i in range(0, len(keys), 50):
-            chunk = keys[i : i + 50]
-            placeholders = ",".join("?" * len(chunk))
-            rows = conn.execute(
-                f"""
-                SELECT json_extract(body, '$.ssid') AS ssid, observed_at
-                FROM observations
-                WHERE json_extract(body, '$.kind') = 'probe'
-                  AND json_extract(body, '$.ssid') IN ({placeholders})
-                """,
-                chunk,
-            )
-            for ssid, observed_at in rows:
-                agg = aggs.get((ssid or "").strip())
-                if agg:
-                    _note_ts(agg, float(observed_at))
+        # One window scan — per-SSID json_extract lookups re-scan the whole table.
+        rows = conn.execute(
+            """
+            SELECT json_extract(body, '$.ssid') AS ssid, observed_at
+            FROM observations
+            WHERE observed_at >= ?
+              AND json_extract(body, '$.kind') = 'probe'
+              AND length(coalesce(json_extract(body, '$.ssid'), '')) > 0
+            ORDER BY observed_at
+            """,
+            (float(since),),
+        )
+        for ssid, observed_at in rows:
+            name = (ssid or "").strip()
+            if name not in keyset:
+                continue
+            if samples[name] >= MAX_SLOT_SAMPLES_PER_DEVICE:
+                continue
+            agg = aggs.get(name)
+            if not agg:
+                continue
+            samples[name] += 1
+            _note_ts(agg, float(observed_at))
     finally:
         conn.close()
 
@@ -393,10 +422,22 @@ def list_regular_devices(
     ignored_macs = {(k.get("address") or "").upper() for k in known}
     mac_labels = {(k.get("address") or "").upper(): (k.get("label") or "") for k in known}
     ignored_ssid_set = {s for s in (ignored_ssids or []) if s}
+    cache_key = (
+        f"{Path(db_path).resolve()}|{include_emerging}|{include_ignored}|"
+        f"{len(ignored_macs)}|{len(ignored_ssid_set)}"
+    )
+    now = time.time()
+    with _regular_lock:
+        hit = _regular_cache.get(cache_key)
+        if hit and now - hit[0] < _REGULAR_CACHE_TTL:
+            cached = dict(hit[1])
+            cached["cache"] = "hit"
+            return cached
 
     started = time.time()
-    mac_aggs = _seed_mac_aggs(db_path)
-    ssid_aggs = _seed_ssid_aggs(db_path)
+    since = _lookback_start(now)
+    mac_aggs = _seed_mac_aggs(db_path, since=since)
+    ssid_aggs = _seed_ssid_aggs(db_path, since=since)
 
     pattern_macs = [
         addr
@@ -408,8 +449,11 @@ def list_regular_devices(
         for ssid, agg in ssid_aggs.items()
         if (_local(agg.last_seen).date() - _local(agg.first_seen).date()).days >= 1
     ]
-    _fill_mac_slots(db_path, mac_aggs, pattern_macs)
-    _fill_ssid_slots(db_path, ssid_aggs, pattern_ssids)
+    # Cap slot fills — full history per device is the expensive path on large stores.
+    pattern_macs = sorted(pattern_macs, key=lambda a: -mac_aggs[a].observations)[:MAX_PATTERN_MAC_FILL]
+    pattern_ssids = sorted(pattern_ssids, key=lambda s: -ssid_aggs[s].observations)[:MAX_PATTERN_SSID_FILL]
+    _fill_mac_slots(db_path, mac_aggs, pattern_macs, since=since)
+    _fill_ssid_slots(db_path, ssid_aggs, pattern_ssids, since=since)
 
     mac_rows = []
     skipped_ignored_macs = 0
@@ -450,7 +494,7 @@ def list_regular_devices(
         key=lambda r: (-r["days_seen"], -r["observations"], -r["last_seen"]),
     )[:100]
 
-    return {
+    payload = {
         "timezone": "America/New_York",
         "include_ignored": include_ignored,
         "regular": regular,
@@ -463,6 +507,7 @@ def list_regular_devices(
         "scanned_ssids": len(ssid_aggs),
         "hidden_ignored_macs": skipped_ignored_macs,
         "hidden_ignored_ssids": skipped_ignored_ssids,
+        "lookback_days": LOOKBACK_SECONDS // 86400,
         "thresholds": {
             "min_distinct_days": MIN_DISTINCT_DAYS,
             "min_weekday_days": MIN_WEEKDAY_DAYS_FOR_PATTERN,
@@ -471,7 +516,11 @@ def list_regular_devices(
             "min_span_days": MIN_SPAN_DAYS,
         },
         "elapsed_seconds": round(time.time() - started, 3),
+        "cache": "miss",
     }
+    with _regular_lock:
+        _regular_cache[cache_key] = (time.time(), payload)
+    return payload
 
 
 def entity_calendar(db_path: Path, *, kind: str, key: str) -> dict:

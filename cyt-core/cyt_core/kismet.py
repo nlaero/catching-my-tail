@@ -51,11 +51,23 @@ def ingest(path, store, *, session, observer, batch_size=1000, retention_before=
             return {"path": str(path), "state": "empty_capture", "rows_read": 0,
                     "inserted": 0, "skipped": {}, "more": False}
         capture_id = "kismet-v11:" + digest(first)
-        identity = hashlib.sha256(encoded([session, observer, capture_id]).encode()).hexdigest()
+        # Checkpoint identity is capture+observer only — mode/session retarget must not
+        # rewind last_row and re-insert the same packets under a new session tag.
+        identity = hashlib.sha256(encoded([observer, capture_id]).encode()).hexdigest()
         # Serialize writers before reading the checkpoint; concurrent collectors cannot rewind it.
         store.db.execute("BEGIN IMMEDIATE")
         try:
             previous = store.db.execute("SELECT * FROM sources WHERE identity=?", (identity,)).fetchone()
+            if previous is None:
+                # Legacy rows keyed by session+observer+capture — adopt the farthest checkpoint.
+                legacy = store.db.execute(
+                    """SELECT * FROM sources
+                       WHERE path=? AND observer=?
+                       ORDER BY last_row DESC LIMIT 1""",
+                    (str(path), observer),
+                ).fetchone()
+                if legacy is not None:
+                    previous = legacy
             last_row = previous["last_row"] if previous else 0
             if previous:
                 anchor = with_source.execute(f"SELECT {SELECT} FROM packets WHERE rowid=?", (last_row,)).fetchone()
@@ -91,7 +103,8 @@ def ingest(path, store, *, session, observer, batch_size=1000, retention_before=
             totals.update(counts)
             last = rows[-1] if rows else None
             store.db.execute("""INSERT INTO sources VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(identity) DO UPDATE SET path=excluded.path, last_row=excluded.last_row,
+                ON CONFLICT(identity) DO UPDATE SET path=excluded.path, session=excluded.session,
+                last_row=excluded.last_row,
                 last_digest=excluded.last_digest, rows_read=excluded.rows_read, inserted=excluded.inserted,
                 skipped=excluded.skipped, checked_at=excluded.checked_at, last_packet_at=excluded.last_packet_at""",
                 (identity, str(path), session, observer, last["rowid"] if last else last_row,

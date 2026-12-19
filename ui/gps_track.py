@@ -1,9 +1,10 @@
 """Hardware GPS track for MOBILE multi-location weighting.
 
 Browser geolocation is intentionally excluded — it must not arm geo-gated
-boosting. Fixes come from gpsd (when running) or direct USB serial NMEA
-(`/dev/ttyACM*`, `/dev/ttyUSB*`) so a plugged-in receiver works without
-waiting on packaging or a mandatory gpsd install.
+boosting. Fixes come from gpsd when it is listening; otherwise direct USB serial NMEA.
+Serial opens prefer `/dev/serial/by-id/…` (u-blox 7 on this Pi) so a
+`ttyACM*` / `ttyUSB*` rename cannot drop the hardware track.
+While gpsd owns the receiver, this reader does not open the tty.
 
 Track file: gps_track.jsonl (TPV-like records with source=hardware).
 Env: CYT_GPS_TRACK overrides the track path (keeps the feature portable).
@@ -35,6 +36,37 @@ TRACK_RETENTION_SECONDS = 6 * 3600
 MAX_TRACK_LINES = 50000
 SERIAL_BAUDS = (9600, 38400, 115200)
 SERIAL_READ_SECONDS = 2.0
+# Stable udev name for the u-blox 7; survives ttyACM renumbering.
+UBLOX7_BY_ID = (
+    "/dev/serial/by-id/"
+    "usb-u-blox_AG_-_www.u-blox.com_u-blox_7_-_GPS_GNSS_Receiver-if00"
+)
+
+
+def _realpath(path: str) -> str:
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return path
+
+
+def stable_gps_device(path: str | None) -> str | None:
+    """Return the by-id path for a serial GPS when udev provides one."""
+    if not path:
+        return path
+    real = _realpath(path)
+    by_id = Path("/dev/serial/by-id")
+    if by_id.is_dir():
+        preferred = Path(UBLOX7_BY_ID)
+        if preferred.exists() and _realpath(str(preferred)) == real:
+            return str(preferred)
+        for candidate in sorted(by_id.iterdir()):
+            try:
+                if _realpath(str(candidate)) == real:
+                    return str(candidate)
+            except OSError:
+                continue
+    return path
 
 
 def miles_to_meters(miles: float) -> float:
@@ -115,19 +147,25 @@ def _parse_nmea_fix(line: str) -> tuple[float, float] | None:
 
 
 def _list_serial_devices() -> list[str]:
+    """Serial GPS paths, stable by-id names first, then tty fallbacks."""
     found: list[str] = []
-    for name in ("ttyACM*", "ttyUSB*"):
-        found.extend(str(p) for p in sorted(Path("/dev").glob(name)))
+    ublox = Path(UBLOX7_BY_ID)
+    if ublox.exists():
+        found.append(str(ublox))
     by_id = Path("/dev/serial/by-id")
     if by_id.is_dir():
         for p in sorted(by_id.iterdir()):
             found.append(str(p))
-    seen: set[str] = set()
+    for name in ("ttyACM*", "ttyUSB*"):
+        found.extend(str(p) for p in sorted(Path("/dev").glob(name)))
+    seen_real: set[str] = set()
     out: list[str] = []
     for item in found:
-        if item not in seen:
-            seen.add(item)
-            out.append(item)
+        real = _realpath(item)
+        if real in seen_real:
+            continue
+        seen_real.add(real)
+        out.append(stable_gps_device(item) or item)
     return out
 
 
@@ -172,7 +210,7 @@ def sample_serial_nmea(timeout: float = SERIAL_READ_SECONDS) -> dict | None:
                         lat, lon = parsed
                         return {
                             "class": "TPV",
-                            "device": device,
+                            "device": stable_gps_device(device) or device,
                             "mode": 3,
                             "time": _iso_now(),
                             "lat": lat,
@@ -230,7 +268,7 @@ def sample_gpsd_fix(host: str = "127.0.0.1", port: int = 2947, timeout: float = 
                         record = {**record, "time": _iso_now()}
                     return {
                         "class": "TPV",
-                        "device": str(device),
+                        "device": stable_gps_device(str(device)) or str(device),
                         "mode": int(record["mode"]),
                         "time": record["time"],
                         "lat": float(record["lat"]),
@@ -247,9 +285,25 @@ def sample_gpsd_fix(host: str = "127.0.0.1", port: int = 2947, timeout: float = 
     return None
 
 
+def gpsd_listening(host: str = "127.0.0.1", port: int = 2947, timeout: float = 0.4) -> bool:
+    """True when gpsd (or its socket) accepts a local TCP connection."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def poll_and_record_hardware() -> dict | None:
-    """Sample hardware GPS (gpsd first, then USB serial NMEA) and append if fix."""
-    record = sample_gpsd_fix() or sample_serial_nmea()
+    """Sample hardware GPS from gpsd, or USB serial NMEA only if gpsd is down."""
+    record = sample_gpsd_fix()
+    if record:
+        _append_record(record)
+        return record
+    # gpsd owns the serial port; do not open the tty and fight it.
+    if gpsd_listening():
+        return None
+    record = sample_serial_nmea()
     if not record:
         return None
     _append_record(record)
@@ -263,7 +317,7 @@ def load_track(*, since: float | None = None, device: str | None = None) -> GPST
     times: list[float] = []
     positions: list[Position | None] = []
     stats = {"lines": 0, "selected_tpv": 0, "complete_fix_epochs": 0, "source": "hardware_file"}
-    chosen_device = device
+    chosen_device = stable_gps_device(device) if device else None
     try:
         with TRACK_PATH.open(encoding="utf-8") as handle:
             for raw in handle:
@@ -281,7 +335,7 @@ def load_track(*, since: float | None = None, device: str | None = None) -> GPST
                     continue
                 if record.get("source") and record.get("source") != "hardware":
                     continue  # never treat browser as hardware
-                dev = record.get("device")
+                dev = stable_gps_device(record.get("device"))
                 if not isinstance(dev, str) or not dev:
                     continue
                 if chosen_device is None:
@@ -351,6 +405,63 @@ def track_status() -> dict:
         "path": str(TRACK_PATH),
         "note": "Hardware GPS track active — MOBILE multi-location weighting can apply",
     }
+
+
+def latest_fix_coords(*, max_age: float = 120.0) -> dict | None:
+    """Best-effort latest hardware fix for SITE SURVEY site tagging.
+
+    Returns ``{lat, lon, recorded_at, age_seconds, device}`` or None.
+    """
+    poll_and_record_hardware()
+    if not TRACK_PATH.is_file():
+        return None
+    newest: dict | None = None
+    newest_ts = 0.0
+    try:
+        with TRACK_PATH.open(encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict) or record.get("class") != "TPV":
+                    continue
+                if record.get("source") and record.get("source") != "hardware":
+                    continue
+                if record.get("mode") not in (2, 3):
+                    continue
+                try:
+                    lat = float(record["lat"])
+                    lon = float(record["lon"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                try:
+                    from cyt_core.gps import utc_seconds
+
+                    ts = utc_seconds(record["time"]) if "time" in record else float(record.get("recorded_at") or 0)
+                except (KeyError, TypeError, ValueError):
+                    ts = float(record.get("recorded_at") or 0)
+                if ts >= newest_ts:
+                    newest_ts = ts
+                    newest = {
+                        "lat": lat,
+                        "lon": lon,
+                        "recorded_at": ts,
+                        "device": stable_gps_device(record.get("device")) or record.get("device"),
+                        "source": "hardware",
+                    }
+    except OSError:
+        return None
+    if not newest:
+        return None
+    age = time.time() - float(newest["recorded_at"] or 0)
+    if age > max_age:
+        return None
+    newest["age_seconds"] = age
+    return newest
 
 
 def geotag_window(observations, track: GPSTrack | None) -> tuple[list, dict]:

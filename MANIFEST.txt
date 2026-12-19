@@ -29,11 +29,13 @@ systemd/cyt-serve.service.in
 systemd/cyt-ui.service.in
 systemd/kismet-cyt.service.in
 ui/app.py
+ui/band_lookup.py
 ui/bin/cyt-netctl
 ui/client_lan.py
 ui/gps_track.py
 ui/hardware.py
 ui/history.py
+ui/home_alerts.py
 ui/map_locations.py
 ui/oui.py
 ui/probe_history.py
@@ -42,6 +44,7 @@ ui/regularity.py
 ui/retention.py
 ui/seen_range.py
 ui/static/app.js
+ui/static/band.js
 ui/static/calendar-ui.js
 ui/static/chrome.js
 ui/static/gps-status.js
@@ -64,7 +67,13 @@ ui/static/seen.js
 ui/static/settings.html
 ui/static/settings.js
 ui/static/style.css
+ui/static/survey.html
+ui/static/survey.js
+ui/static/tags.html
+ui/static/tags.js
 ui/static/wifi-status.js
+ui/survey.py
+ui/tags.py
 ui/wigle.env.example
 ui/wigle.py
 VERSION

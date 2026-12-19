@@ -38,8 +38,9 @@ function paint(data) {
   const rows = data.results || [];
   meta.textContent =
     `${data.start_local || "?"} → ${data.end_local || "?"} · ` +
-    `${data.count || 0} shown (${data.mac_count || 0} MAC, ${data.ssid_count || 0} probe SSID) · ` +
-    `scanned ${data.scanned_observations || 0} obs` +
+    `${data.count || 0} shown (${data.mac_count || 0} MAC, ${data.ssid_count || 0} probe SSID` +
+    (data.passerby_count ? `, ${data.passerby_count} passerby` : "") +
+    `) · scanned ${data.scanned_observations || 0} obs` +
     (data.skipped_ignored ? ` · hid ${data.skipped_ignored} ignored` : "") +
     (data.truncated ? " · truncated" : "");
 
@@ -71,12 +72,20 @@ function paint(data) {
       title.append(ign);
     }
     main.append(title);
+    if (window.cytBand) window.cytBand.append(main, row);
 
     const detail = document.createElement("p");
     detail.className = "detail";
     detail.textContent =
       `${row.observations} obs · first ${row.first_seen_local || "—"} · last ${row.last_seen_local || "—"}`;
     main.append(detail);
+
+    if (row.passerby) {
+      const note = document.createElement("p");
+      note.className = "detail";
+      note.textContent = "Passerby in this range (2 obs, ≥15 min apart) — range label only";
+      main.append(note);
+    }
 
     if (row.kind === "mac" && (row.ssids || []).length) {
       const probes = document.createElement("p");
@@ -97,6 +106,13 @@ function paint(data) {
     badge.className = "badge";
     badge.textContent = row.kind === "ssid" ? "probe SSID" : "MAC";
     side.append(badge);
+    if (row.passerby) {
+      const passer = document.createElement("span");
+      passer.className = "badge badge-passerby";
+      passer.textContent = "passerby";
+      passer.title = "Seen-in-period label for this range only (not permanent)";
+      side.append(passer);
+    }
 
     const actions = document.createElement("div");
     actions.className = "list-row-actions";

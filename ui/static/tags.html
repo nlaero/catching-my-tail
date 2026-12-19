@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f1410">
+  <title>Tags · Catching Your Tail -Nate's Mod</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=IBM+Plex+Sans:wght@400;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="site-header" id="site-header">
+    <button type="button" class="nav-toggle" id="nav-toggle" aria-controls="site-nav" aria-expanded="false" aria-label="Open menu">
+      <span class="nav-toggle-bars" aria-hidden="true"></span>
+    </button>
+    <h1 class="brand"><a class="brand-text" href="/">Catching Your Tail -Nate's Mod</a></h1>
+  </header>
+
+  <div class="nav-backdrop is-closed" id="nav-backdrop" aria-hidden="true"></div>
+
+  <nav class="site-nav is-closed" id="site-nav" aria-label="Site" aria-hidden="true">
+    <div class="site-nav-head">
+      <p class="site-nav-title">Menu</p>
+      <button type="button" class="nav-close" id="nav-close" aria-label="Close menu">×</button>
+    </div>
+
+    <section class="nav-block nav-block-links">
+      <ul class="site-nav-list">
+        <li><a href="/">Live Capture</a></li>
+        <li><a href="/survey">Site Survey</a></li>
+        <li><a href="/map">SSID Location Map</a></li>
+        <li><a href="/probe-history">Probe History Log</a></li>
+        <li><a href="/regular">Devices Regularly Seen</a></li>
+        <li><a href="/seen">Seen in period</a></li>
+        <li><a href="/ignore">Ignore list</a></li>
+        <li><a href="/tags" aria-current="page">Tags</a></li>
+        <li><a href="/settings">Settings</a></li>
+        <li><a href="/help">Operating Instructions</a></li>
+      </ul>
+    </section>
+
+    <section class="nav-block nav-block-connection">
+      <h2 class="nav-heading">Connection status</h2>
+      <div class="services" id="services" aria-label="Service status"></div>
+      <div class="wifi-status" id="wifi-status" aria-label="Capture adapter status"></div>
+      <div class="gps-status" id="gps-status" aria-label="GPS status"></div>
+      <div class="meta" id="meta"></div>
+    </section>
+
+    <section class="nav-block nav-block-mode">
+      <h2 class="nav-heading">Mode</h2>
+      <div class="mode-tabs" id="mode-tabs" role="tablist" aria-label="Analysis mode"></div>
+    </section>
+  </nav>
+
+  <div class="wrap page-ignore">
+    <h2 class="page-title">Tags</h2>
+    <p class="hint">Tag a MAC or probe SSID in any mode. When a tagged identifier appears in Live Activity, Live raises an immediate alert (state <code>tagged</code>). Tags are not ignores — ignored devices stay silent.</p>
+
+    <div id="error" class="error" hidden></div>
+    <p id="toast" class="hint" hidden></p>
+
+    <section class="settings-section">
+      <h3>Add tag</h3>
+      <form class="inline mac" id="tag-form">
+        <label>Kind
+          <select name="kind">
+            <option value="mac">MAC</option>
+            <option value="ssid">Probe SSID</option>
+          </select>
+        </label>
+        <label>Key
+          <input name="key" type="text" placeholder="AA:BB:CC:DD:EE:FF or SSID" required autocomplete="off" spellcheck="false">
+        </label>
+        <label>Label
+          <input name="label" type="text" placeholder="optional" autocomplete="off">
+        </label>
+        <label>Note
+          <input name="note" type="text" placeholder="optional" autocomplete="off">
+        </label>
+        <button class="primary" type="submit">Add tag</button>
+      </form>
+    </section>
+
+    <section class="settings-section">
+      <div class="section-head">
+        <h3>Tagged set</h3>
+        <p class="hint" id="tag-count">Loading…</p>
+      </div>
+      <div id="tag-list"></div>
+    </section>
+
+    <footer>
+      <p><a href="/">← Live Capture</a> · <a href="/ignore">Ignore list</a> · <a href="/settings">Settings</a></p>
+    </footer>
+  </div>
+
+  <script src="/chrome.js"></script>
+  <script src="/gps-status.js"></script>
+  <script src="/wifi-status.js"></script>
+  <script src="/nav-status.js"></script>
+  <script src="/band.js"></script>
+  <script src="/tags.js"></script>
+</body>
+</html>

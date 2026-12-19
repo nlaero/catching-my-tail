@@ -83,6 +83,214 @@ let preferredSort = null; // user-chosen sort; survives poll races
 let refreshSeq = 0;
 let refreshQueued = false;
 
+/** Display-only list clear watermarks (unix seconds). Hide rows with last_seen <= watermark.
+ *  Does not wipe logs, observation DB, or alert/HOME digest stores. */
+const DISPLAY_CLEAR_KEYS = {
+  alerts: "cyt-display-clear-alerts",
+  recent: "cyt-display-clear-recent",
+  probes: "cyt-display-clear-probes",
+  lingerers: "cyt-display-clear-lingerers",
+};
+
+/** Sticky tagged alerts (browser-local). Survive Live Activity hold-window drops;
+ *  dismissed only by Clear Alerts watermark (same as other alert rows). */
+const STICKY_TAGGED_ALERTS_KEY = "cyt-sticky-tagged-alerts";
+
+/** Detection-period observation count that parks a row in Lingerers (HOME/TRAVEL display only).
+ *  Uses window/period obs — not lifetime store totals. Hard floor: ≥100. */
+const LINGERER_MIN_OBS = 100;
+
+/** Live Activity lookback seconds from last overview (default 60). */
+let liveActivityPeriodSeconds = 60;
+/** Active Live Capture tab: live | alerts | lingerers */
+let activeLiveTab = "live";
+/** Tagged alert keys from previous refresh — used to auto-switch on new tagged hits. */
+let prevTaggedAlertKeys = new Set();
+let liveTabsBound = false;
+
+function displayClearAt(list) {
+  const key = DISPLAY_CLEAR_KEYS[list];
+  if (!key) return 0;
+  const raw = Number(localStorage.getItem(key) || 0);
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+function setDisplayClearAt(list, atSeconds) {
+  const key = DISPLAY_CLEAR_KEYS[list];
+  if (!key) return;
+  localStorage.setItem(key, String(atSeconds));
+}
+
+function rowLastSeen(row) {
+  const v = row.last_seen ?? row.last_observed_at ?? row.window_last_seen;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function filterDisplayCleared(rows, list) {
+  const cut = displayClearAt(list);
+  if (!cut) return rows || [];
+  return (rows || []).filter((row) => rowLastSeen(row) > cut);
+}
+
+function loadStickyTaggedAlerts() {
+  try {
+    const raw = localStorage.getItem(STICKY_TAGGED_ALERTS_KEY);
+    if (!raw) return {};
+    const data = JSON.parse(raw);
+    return data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveStickyTaggedAlerts(map) {
+  try {
+    localStorage.setItem(STICKY_TAGGED_ALERTS_KEY, JSON.stringify(map || {}));
+  } catch (_) { /* quota / private mode */ }
+}
+
+/** Merge live tagged alerts into sticky store; drop sticky rows dismissed by Clear watermark. */
+function mergeStickyTaggedAlerts(serverAlerts) {
+  const sticky = loadStickyTaggedAlerts();
+  const cut = displayClearAt("alerts");
+  for (const row of serverAlerts || []) {
+    if (!isTaggedAlertRow(row)) continue;
+    const key = rowIdentKey(row);
+    if (!key || key.endsWith(":")) continue;
+    const prev = sticky[key];
+    const ls = rowLastSeen(row);
+    if (!prev || ls >= rowLastSeen(prev)) {
+      sticky[key] = {
+        ...row,
+        alert_source: "tag",
+        state: "tagged",
+        sticky_tagged: true,
+      };
+    }
+  }
+  // Prune entries already dismissed by Clear Alerts (won't show until seen again).
+  if (cut > 0) {
+    for (const key of Object.keys(sticky)) {
+      if (rowLastSeen(sticky[key]) <= cut) delete sticky[key];
+    }
+  }
+  saveStickyTaggedAlerts(sticky);
+  return Object.values(sticky);
+}
+
+/** Alerts list: non-tagged from server + sticky tagged (until Clear Alerts). */
+function mergeAlertsWithStickyTagged(serverAlerts) {
+  const stickyTagged = mergeStickyTaggedAlerts(serverAlerts);
+  const taggedKeys = new Set(
+    stickyTagged.map(rowIdentKey).filter((k) => k && !k.endsWith(":")),
+  );
+  const out = [...stickyTagged];
+  for (const row of serverAlerts || []) {
+    if (isTaggedAlertRow(row)) continue; // already in sticky
+    const key = rowIdentKey(row);
+    if (taggedKeys.has(key)) continue; // tagged sticky wins over digest for same id
+    out.push(row);
+  }
+  return out;
+}
+
+function clearDisplayList(list) {
+  const now = Date.now() / 1000;
+  if (list === "alerts") {
+    // Clear Alerts: dismiss current alert rows until those devices are seen again.
+    setDisplayClearAt(list, now);
+    // Drop sticky tagged alerts that this clear dismisses.
+    const sticky = loadStickyTaggedAlerts();
+    let changed = false;
+    for (const key of Object.keys(sticky)) {
+      if (rowLastSeen(sticky[key]) <= now) {
+        delete sticky[key];
+        changed = true;
+      }
+    }
+    if (changed) saveStickyTaggedAlerts(sticky);
+  } else {
+    // Live Activity / Lingerers: only drop rows with no obs longer than the
+    // Live Activity period. Still-detected devices (last_seen within the period) stay.
+    const period = Math.max(60, Number(liveActivityPeriodSeconds) || 60);
+    const cut = now - period;
+    setDisplayClearAt(list, cut);
+    // Merged Live Activity list shares one clear across former recent+probes keys.
+    if (list === "recent") setDisplayClearAt("probes", cut);
+  }
+  refresh();
+}
+
+function mergeLiveActivityRows(recentRows, probeRows) {
+  /** One Live Activity list: MACs + probe SSIDs, deduped by ident, newest last_seen wins. */
+  const byKey = new Map();
+  for (const row of [...(recentRows || []), ...(probeRows || [])]) {
+    if (!row) continue;
+    const key = rowIdentKey(row);
+    if (!key || key.endsWith(":")) continue;
+    const prev = byKey.get(key);
+    if (!prev || rowLastSeen(row) >= rowLastSeen(prev)) byKey.set(key, row);
+  }
+  const rows = [...byKey.values()];
+  const sort = currentSort();
+  if (sort === "most_seen") {
+    rows.sort((a, b) => (rowPeriodObs(b) - rowPeriodObs(a)) || (rowLastSeen(b) - rowLastSeen(a)));
+  } else if (sort === "first_seen") {
+    rows.sort((a, b) => (Number(a.first_seen || a.first_observed_at || 0) - Number(b.first_seen || b.first_observed_at || 0)));
+  } else if (sort === "buckets") {
+    rows.sort((a, b) => ((b.time_buckets || 0) - (a.time_buckets || 0)) || (rowPeriodObs(b) - rowPeriodObs(a)));
+  } else {
+    rows.sort((a, b) => rowLastSeen(b) - rowLastSeen(a));
+  }
+  return rows;
+}
+
+function rowIdentKey(row) {
+  const isSsid = row.kind === "ssid" || row.match_kind === "directed_ssid" || row.protocol === "wifi_ssid";
+  if (isSsid) return `ssid:${row.ssid || row.label || row.address || ""}`;
+  return `mac:${(row.address || "").toUpperCase()}`;
+}
+
+function rowPeriodObs(row) {
+  const period = Number(row.window_observations);
+  if (Number.isFinite(period) && period >= 0) return period;
+  return Number(row.observations || 0);
+}
+
+function isLingererRow(row) {
+  return rowPeriodObs(row) >= LINGERER_MIN_OBS;
+}
+
+function lingerersEnabled(mode) {
+  const id = mode && mode.id;
+  return id === "HOME" || id === "TRAVEL";
+}
+
+function collectLingerers(recentRows, probeRows) {
+  const byKey = new Map();
+  for (const row of [...(probeRows || []), ...(recentRows || [])]) {
+    if (!isLingererRow(row)) continue;
+    const key = rowIdentKey(row);
+    if (!key.endsWith(":") && !byKey.has(key)) byKey.set(key, row);
+  }
+  return [...byKey.values()];
+}
+
+function withoutParkedKeys(rows, parkedKeys) {
+  if (!parkedKeys || !parkedKeys.size) return rows || [];
+  return (rows || []).filter((row) => !parkedKeys.has(rowIdentKey(row)));
+}
+
+function appendClassifiedRows(container, rows) {
+  if (!container) return;
+  container.replaceChildren();
+  for (const row of rows) {
+    const isSsid = row.kind === "ssid" || row.match_kind === "directed_ssid" || row.protocol === "wifi_ssid";
+    container.append(isSsid ? renderProbe(row) : renderRecent(row));
+  }
+}
+
 function currentSort() {
   if (preferredSort && SORT_OPTIONS.includes(preferredSort)) return preferredSort;
   const sel = $("sort");
@@ -149,6 +357,51 @@ function ignoreSsidButton(ssid) {
   return btn;
 }
 
+function tagMacButton(mac, label) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "Tag MAC";
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await api("/api/tags", {
+        method: "POST",
+        body: JSON.stringify({
+          action: "add",
+          kind: "mac",
+          key: mac,
+          label: label && label !== mac ? label : "",
+        }),
+      });
+      await refresh();
+    } catch (err) {
+      alert(err.message);
+      btn.disabled = false;
+    }
+  });
+  return btn;
+}
+
+function tagSsidButton(ssid) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "Tag SSID";
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await api("/api/tags", {
+        method: "POST",
+        body: JSON.stringify({action: "add", kind: "ssid", key: ssid}),
+      });
+      await refresh();
+    } catch (err) {
+      alert(err.message);
+      btn.disabled = false;
+    }
+  });
+  return btn;
+}
+
 function vendorLine(row) {
   const el = document.createElement("div");
   el.className = "vendor";
@@ -180,20 +433,92 @@ function historyLine(row) {
   return el;
 }
 
-function renderModeTabs(modes, selected, clearPreview, needsMode) {
+function renderSurveyChrome(selected, survey, surveyGate) {
+  const isSurvey = !!(selected && selected.id === "SITE_SURVEY");
+  const navBox = $("survey-nav-box");
+  if (navBox) navBox.hidden = !isSurvey;
+  const sGate = $("survey-gate");
+  if (sGate) sGate.hidden = !surveyGate;
+  const msg = $("survey-gate-msg");
+  if (msg && survey) msg.textContent = survey.gate_message || msg.textContent;
+  const navStatus = $("survey-nav-status");
+  if (navStatus && survey) {
+    const caseName = (survey.active_case && survey.active_case.name) || "no case";
+    const siteName = (survey.active_site && survey.active_site.name) || "no site";
+    navStatus.textContent = survey.scanning
+      ? `Scanning · ${caseName} / ${siteName}`
+      : `${caseName} / ${siteName} · ${survey.gate_message || ""}`;
+  }
+  const canStart = !!(survey && survey.can_scan);
+  const scanning = !!(survey && survey.scanning);
+  for (const id of ["survey-nav-start", "survey-live-start"]) {
+    const btn = $(id);
+    if (!btn) continue;
+    btn.hidden = !isSurvey || scanning;
+    btn.disabled = !canStart;
+  }
+  for (const id of ["survey-nav-stop", "survey-live-stop"]) {
+    const btn = $(id);
+    if (!btn) continue;
+    btn.hidden = !isSurvey || !scanning;
+    btn.disabled = !scanning;
+  }
+}
+
+async function surveyStartFromLive() {
+  try {
+    await api("/api/survey/scan/start", {method: "POST", body: "{}"});
+    await refresh({syncSort: true});
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function surveyStopFromLive() {
+  try {
+    await api("/api/survey/scan/stop", {method: "POST", body: "{}"});
+    await refresh({syncSort: true});
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+function paintModeChrome(selectedId) {
+  if (window.cytSetHeaderMode) window.cytSetHeaderMode(selectedId || "");
+  const box = $("mode-tabs");
+  if (!box) return;
+  for (const btn of box.querySelectorAll("button")) {
+    const id = btn.dataset.modeId || btn.textContent;
+    const on = id === selectedId;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    btn.disabled = false;
+  }
+}
+
+function renderModeTabs(modes, selected, clearPreview, needsMode, surveyGate, survey) {
   const box = $("mode-tabs");
   if (!box) return;
   box.replaceChildren();
   const gate = $("mode-gate");
   if (gate) gate.hidden = !needsMode;
+  renderSurveyChrome(selected, survey || (selected && selected.survey), surveyGate);
+  paintModeChrome(selected && selected.id);
   for (const mode of modes || []) {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.textContent = mode.id;
+    btn.dataset.modeId = mode.id;
+    btn.textContent = mode.tab || mode.id;
+    btn.title = mode.label || mode.id;
     btn.className = mode.id === (selected && selected.id) ? "active" : "";
     btn.setAttribute("aria-pressed", mode.id === (selected && selected.id) ? "true" : "false");
     btn.addEventListener("click", async () => {
+      // Always close the side menu on a mode click (even if already selected).
+      if (window.cytCloseNav) window.cytCloseNav();
+      else document.body.classList.remove("nav-open");
       if (mode.id === (selected && selected.id)) return;
+      // Optimistic UI: show the new mode immediately; do not wait on overview rebuild.
+      paintModeChrome(mode.id);
       btn.disabled = true;
       try {
         const result = await api("/api/mode", {method: "POST", body: JSON.stringify({mode: mode.id})});
@@ -202,10 +527,13 @@ function renderModeTabs(modes, selected, clearPreview, needsMode) {
         else if (result && result.mode_info && result.mode_info.preset) {
           setSortSelect(result.mode_info.preset.sort);
         }
-        document.body.classList.remove("nav-open");
-        await refresh({syncSort: true});
+        paintModeChrome((result && result.mode) || mode.id);
+        // Background refresh — mode already applied; lists catch up without blocking the click.
+        refresh({syncSort: true});
       } catch (err) {
         alert(err.message);
+        paintModeChrome(selected && selected.id);
+      } finally {
         btn.disabled = false;
       }
     });
@@ -222,13 +550,13 @@ function renderModeTabs(modes, selected, clearPreview, needsMode) {
       const block = document.createElement("p");
       block.className = "hint mode-ref";
       const title = document.createElement("strong");
-      title.textContent = `${mode.id}: `;
+      title.textContent = `${mode.label || mode.id}: `;
       block.append(title);
       block.append(document.createTextNode(mode.blurb || ""));
       blurbs.append(block);
     }
   }
-  const showBaseline = !!(selected && selected.show_baseline) && !needsMode;
+  const showBaseline = !!(selected && selected.show_baseline) && !needsMode && !(selected && selected.id === "SITE_SURVEY");
   const baseline = $("baseline-box");
   if (baseline) baseline.hidden = !showBaseline;
   const geoBox = $("geo-miles-box");
@@ -280,8 +608,9 @@ function renderSessions(sessions, sessionHelp) {
 
 function renderAlert(row) {
   const isSsid = row.match_kind === "directed_ssid" || row.protocol === "wifi_ssid";
+  const isTagged = row.alert_source === "tag" || row.state === "tagged";
   const el = document.createElement("article");
-  el.className = `row list-row alert${isSsid ? " ssid" : ""}`;
+  el.className = `row list-row alert${isSsid ? " ssid" : ""}${isTagged ? " tagged-alert" : ""}`;
 
   const main = document.createElement("div");
   main.className = "list-row-main";
@@ -299,6 +628,7 @@ function renderAlert(row) {
   }
   main.append(ident);
   if (!isSsid) main.append(vendorLine(row));
+  if (window.cytBand) window.cytBand.append(main, row);
   main.append(seenLine(row));
   const hist = historyLine(row);
   if (hist) main.append(hist);
@@ -325,24 +655,84 @@ function renderAlert(row) {
   const side = document.createElement("div");
   side.className = "list-row-side";
   const badge = document.createElement("span");
-  badge.className = "badge" + (row.geo_multi_location ? " geo" : "");
-  badge.textContent = row.geo_label
-    || (row.state || "alert").replaceAll("_", " ");
+  badge.className = "badge"
+    + (row.geo_multi_location ? " geo" : "")
+    + (isTagged ? " tag" : "");
+  badge.textContent = isTagged
+    ? "tagged"
+    : (row.geo_label || (row.state || "alert").replaceAll("_", " "));
   side.append(badge);
 
   const actions = document.createElement("div");
   actions.className = "list-row-actions";
   if (isSsid) {
     actions.append(ignoreSsidButton(row.ssid || row.address));
+    actions.append(tagSsidButton(row.ssid || row.address));
     for (const mac of row.contributor_addresses || []) {
       actions.append(ignoreMacButton(mac, `Ignore ${mac}`));
+      actions.append(tagMacButton(mac));
     }
   } else {
     actions.append(ignoreMacButton(row.address));
+    actions.append(tagMacButton(row.address, row.label));
   }
   side.append(actions);
   el.append(main, side);
   return el;
+}
+
+function isTaggedAlertRow(row) {
+  return !!(row && (row.alert_source === "tag" || row.state === "tagged"));
+}
+
+function sortAlertsTaggedFirst(rows) {
+  const tagged = [];
+  const rest = [];
+  for (const row of rows || []) {
+    if (isTaggedAlertRow(row)) tagged.push(row);
+    else rest.push(row);
+  }
+  tagged.sort((a, b) => rowLastSeen(b) - rowLastSeen(a));
+  return [...tagged, ...rest];
+}
+
+function setLiveTab(tabId, {user = false} = {}) {
+  const id = tabId === "alerts" || tabId === "lingerers" ? tabId : "live";
+  activeLiveTab = id;
+  if (user) {
+    try { sessionStorage.setItem("cyt-live-tab", id); } catch (_) { /* ignore */ }
+  }
+  for (const btn of document.querySelectorAll(".live-tab")) {
+    const on = btn.dataset.tab === id;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", on ? "true" : "false");
+  }
+  for (const panel of document.querySelectorAll(".live-panel")) {
+    const match = panel.id === `panel-${id}`;
+    panel.hidden = !match;
+  }
+}
+
+function bindLiveTabs() {
+  if (liveTabsBound) return;
+  const tabs = $("live-tabs");
+  if (!tabs) return;
+  liveTabsBound = true;
+  try {
+    const saved = sessionStorage.getItem("cyt-live-tab");
+    if (saved === "alerts" || saved === "lingerers" || saved === "live") activeLiveTab = saved;
+  } catch (_) { /* ignore */ }
+  tabs.addEventListener("click", (ev) => {
+    const btn = ev.target.closest(".live-tab");
+    if (!btn || !tabs.contains(btn)) return;
+    setLiveTab(btn.dataset.tab || "live", {user: true});
+  });
+  setLiveTab(activeLiveTab);
+}
+
+function setTabCount(tabId, count) {
+  const el = $(`tab-count-${tabId}`);
+  if (el) el.textContent = String(count);
 }
 
 function probeDetailLine(row, isSsid) {
@@ -404,8 +794,9 @@ function allProbesList(row) {
 
 function renderRecent(row) {
   const isSsid = row.kind === "ssid" || row.match_kind === "directed_ssid";
+  const isKnown = !!(row.known || row.ignored);
   const el = document.createElement("article");
-  el.className = `row list-row${isSsid ? " ssid" : ""}`;
+  el.className = `row list-row${isSsid ? " ssid" : ""}${isKnown ? " ignored" : ""}`;
   const main = document.createElement("div");
   main.className = "list-row-main";
   const ident = document.createElement("div");
@@ -429,6 +820,7 @@ function renderRecent(row) {
   }
   main.append(ident);
   if (!isSsid) main.append(vendorLine(row));
+  if (window.cytBand) window.cytBand.append(main, row);
   main.append(seenLine(row));
   const hist = historyLine(row);
   if (hist) main.append(hist);
@@ -443,19 +835,29 @@ function renderRecent(row) {
   const side = document.createElement("div");
   side.className = "list-row-side";
   const badge = document.createElement("span");
-  badge.className = `badge${row.state === "observed" ? " obs" : ""}`;
-  badge.textContent = isSsid ? "probe SSID" : "MAC";
+  if (isKnown) {
+    badge.className = "badge status-badge-ignored";
+    badge.textContent = "known";
+  } else {
+    badge.className = `badge${row.state === "observed" ? " obs" : ""}`;
+    badge.textContent = isSsid ? "probe SSID" : "MAC";
+  }
   side.append(badge);
 
   const actions = document.createElement("div");
   actions.className = "list-row-actions";
+  // Always show Ignore (and Tag) — known/baselined rows stay visible after the
+  // presence fix, but Ignore must remain available on Live Activity + Lingerers.
   if (isSsid) {
     actions.append(ignoreSsidButton(row.ssid || row.label || row.address));
+    actions.append(tagSsidButton(row.ssid || row.label || row.address));
     for (const mac of row.contributor_addresses || []) {
       actions.append(ignoreMacButton(mac, `Ignore ${mac}`));
+      actions.append(tagMacButton(mac));
     }
   } else if (row.address) {
     actions.append(ignoreMacButton(row.address));
+    actions.append(tagMacButton(row.address, row.label));
   }
   if (actions.childNodes.length) side.append(actions);
   el.append(main, side);
@@ -479,7 +881,8 @@ function renderKnown(known, ssids) {
     const item = document.createElement("div");
     item.className = "ignore-item list-item";
     const vendor = row.vendor ? ` · ${esc(row.vendor)}` : "";
-    item.innerHTML = `<span class="ignore-item-main">${esc(row.protocol)} ${esc(row.address)} <small>${esc(row.label || "")}${vendor}</small></span>`;
+    const band = esc((window.cytBand && window.cytBand.label(row)) || row.band_label || "band unknown");
+    item.innerHTML = `<span class="ignore-item-main">${esc(row.protocol)} ${esc(row.address)} <small>${esc(row.label || "")}${vendor}</small> · ${band}</span>`;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "danger";
@@ -563,37 +966,99 @@ async function refresh({syncSort = false} = {}) {
 
     // Keep the select on the sort this request used (or preferredSort), not a stale settings value.
     setSortSelect(preferredSort || data.sort || sort);
-    renderModeTabs(data.modes, data.mode, data.clear_preview, needsMode);
+    const surveyGate = !!data.survey_gate;
+    renderModeTabs(data.modes, data.mode, data.clear_preview, needsMode, surveyGate, data.survey);
+    paintModeChrome(data.mode && data.mode.id);
     if (data.data_help && $("data-help")) {
       $("data-help").dataset.base = data.data_help;
       $("data-help").textContent = data.data_help;
     }
     renderSessions(data.sessions, data.session_help);
+    bindLiveTabs();
+
+    const rawAlerts = data.alerts || [];
+    // Tagged alerts stick in this browser until Clear Alerts — not tied to Live hold window.
+    const mergedAlerts = mergeAlertsWithStickyTagged(rawAlerts);
+    const alertRows = sortAlertsTaggedFirst(filterDisplayCleared(mergedAlerts, "alerts"));
+    const taggedNow = new Set(
+      alertRows.filter(isTaggedAlertRow).map(rowIdentKey).filter((k) => k && !k.endsWith(":")),
+    );
+    let autoSwitchTagged = false;
+    for (const key of taggedNow) {
+      if (!prevTaggedAlertKeys.has(key)) {
+        autoSwitchTagged = true;
+        break;
+      }
+    }
+    prevTaggedAlertKeys = taggedNow;
+    if (autoSwitchTagged) setLiveTab("alerts");
 
     const alerts = $("alerts");
-    alerts.replaceChildren();
-    for (const row of data.alerts || []) alerts.append(renderAlert(row));
-    $("alerts-empty").hidden = (data.alerts || []).length > 0;
-
-    const probes = $("probes");
-    probes.replaceChildren();
-    for (const row of data.probes || []) probes.append(renderProbe(row));
-    $("probes-empty").hidden = (data.probes || []).length > 0;
-
-    const recentHint = $("recent-hint");
-    if (recentHint) {
-      const rh = data.recent_hours != null ? data.recent_hours : (data.settings && data.settings.recent_hours);
-      const rm = data.recent_minutes != null ? data.recent_minutes : (data.settings && data.settings.recent_minutes);
-      const parts = [];
-      if (rh != null) parts.push(`${rh}h`);
-      if (rm != null && Number(rm) > 0) parts.push(`${rm}m`);
-      const look = parts.length ? parts.join(" ") : "default";
-      recentHint.innerHTML =
-        `Display lookback <strong>${esc(look)}</strong> only (edit in <a href="/settings#sec-modes">Settings</a>) — does not change alerts. Same sort. Manage ignores on <a href="/ignore">Ignore list</a>.`;
+    if (alerts) {
+      alerts.replaceChildren();
+      for (const row of alertRows) alerts.append(renderAlert(row));
     }
+    const alertsEmpty = $("alerts-empty");
+    if (alertsEmpty) {
+      alertsEmpty.hidden = alertRows.length > 0;
+      alertsEmpty.textContent = "No recurring alerts right now.";
+    }
+    const homeRefreshBtn = $("home-alerts-refresh-btn");
+    const modeId = data.mode && data.mode.id;
+    if (homeRefreshBtn) homeRefreshBtn.hidden = modeId !== "HOME";
+
+    const rh = data.recent_hours != null ? data.recent_hours : (data.settings && data.settings.recent_hours);
+    const rm = data.recent_minutes != null ? data.recent_minutes : (data.settings && data.settings.recent_minutes);
+    const recentSecs = Number(data.recent_window_seconds);
+    if (Number.isFinite(recentSecs) && recentSecs >= 60) {
+      liveActivityPeriodSeconds = recentSecs;
+    } else {
+      const h = Number(rh) || 0;
+      const m = Number(rm);
+      liveActivityPeriodSeconds = Math.max(60, h * 3600 + (Number.isFinite(m) ? m : 1) * 60);
+    }
+    const useHomeTravel = lingerersEnabled(data.mode) && !needsMode && !data.survey_gate;
+    let parkedKeys = new Set();
+    let lingerRows = [];
+    let rawLingerers = [];
+    if (useHomeTravel) {
+      rawLingerers = collectLingerers(data.recent || [], data.probes || []);
+      lingerRows = filterDisplayCleared(rawLingerers, "lingerers");
+      parkedKeys = new Set(rawLingerers.map(rowIdentKey));
+    }
+    appendClassifiedRows($("lingerers"), lingerRows);
+    const lingerEmpty = $("lingerers-empty");
+    if (lingerEmpty) {
+      lingerEmpty.hidden = lingerRows.length > 0;
+      lingerEmpty.textContent = "None Detected";
+    }
+
+    const mergedRaw = mergeLiveActivityRows(data.recent || [], data.probes || []);
+    const recentRows = withoutParkedKeys(
+      filterDisplayCleared(mergedRaw, "recent"),
+      useHomeTravel ? parkedKeys : null,
+    );
     const recent = $("recent");
-    recent.replaceChildren();
-    for (const row of data.recent || []) recent.append(renderRecent(row));
+    if (recent) {
+      recent.replaceChildren();
+      for (const row of recentRows) recent.append(renderRecent(row));
+    }
+    const recentEmpty = $("recent-empty");
+    if (recentEmpty) {
+      recentEmpty.hidden = recentRows.length > 0;
+      if (!recentRows.length && mergedRaw.length > 0) {
+        recentEmpty.textContent = useHomeTravel
+          ? "No live activity here (lingerers parked, or stale rows cleared)."
+          : "Stale rows cleared — still-detected MACs/SSIDs stay; new sightings appear here.";
+      } else {
+        recentEmpty.textContent = "No live activity in the lookback window.";
+      }
+    }
+
+    setTabCount("live", recentRows.length);
+    setTabCount("alerts", alertRows.length);
+    setTabCount("lingerers", lingerRows.length);
+    setLiveTab(activeLiveTab);
 
     fillSettings(data.settings || {}, {syncSort: syncSort && !preferredSort});
     if ($("known-list")) {
@@ -791,6 +1256,64 @@ const clearSessionBtn = $("clear-session-btn");
 const clearAllBtn = $("clear-all-btn");
 if (clearSessionBtn) clearSessionBtn.addEventListener("click", () => runClear("session"));
 if (clearAllBtn) clearAllBtn.addEventListener("click", () => runClear("all"));
+
+const alertsClearBtn = $("alerts-clear-btn");
+const homeAlertsRefreshBtn = $("home-alerts-refresh-btn");
+const recentClearBtn = $("recent-clear-btn");
+const lingerersClearBtn = $("lingerers-clear-btn");
+if (alertsClearBtn) {
+  alertsClearBtn.addEventListener("click", () => clearDisplayList("alerts"));
+}
+if (homeAlertsRefreshBtn) {
+  homeAlertsRefreshBtn.addEventListener("click", async () => {
+    const btn = homeAlertsRefreshBtn;
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+    try {
+      const before = await api("/api/home-alerts");
+      const beforeAt = before.evaluated_at || before.generated_at || 0;
+      const started = await api("/api/home-alerts/refresh", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (started.status === "busy") {
+        btn.textContent = "Already running…";
+      }
+      // Poll store until evaluate finishes — does not hold the overview lock.
+      const deadline = Date.now() + 120000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1500));
+        const st = await api("/api/home-alerts");
+        const running = st.refresh && st.refresh.running;
+        const at = st.evaluated_at || st.generated_at || 0;
+        if (!running && Number(at) > Number(beforeAt)) break;
+        if (!running && started.status === "busy" && st.refresh && st.refresh.finished_at) break;
+      }
+      await refresh();
+    } catch (err) {
+      alert(err.message || String(err));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = prev || "Check alerts now";
+    }
+  });
+}
+if (recentClearBtn) {
+  recentClearBtn.addEventListener("click", () => clearDisplayList("recent"));
+}
+if (lingerersClearBtn) {
+  lingerersClearBtn.addEventListener("click", () => clearDisplayList("lingerers"));
+}
+
+for (const id of ["survey-nav-start", "survey-live-start"]) {
+  const btn = $(id);
+  if (btn) btn.addEventListener("click", () => surveyStartFromLive());
+}
+for (const id of ["survey-nav-stop", "survey-live-stop"]) {
+  const btn = $(id);
+  if (btn) btn.addEventListener("click", () => surveyStopFromLive());
+}
 
 const geoMilesSave = $("geo-miles-save");
 if (geoMilesSave) {
